@@ -1,7 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FuzzyIndex, extractEventText } from '../lib/fuzzy-index.js'
-import { IndexSync, EmbedQueue } from '../lib/index-sync.js'
+import { IndexSync, EmbedQueue, embedPending } from '../lib/index-sync.js'
+import { EmbeddingError } from '../lib/embedding.js'
+import { createSearchApi } from '../lib/search-service.js'
+import { statusResultSchema } from '../lib/remote.js'
 
 const user = (seq, text, kind = 'user') => ({ seq, type: 'user/message', time: 1000 + seq,
   data: { source: { kind }, content: [{ type: 'text', text }] } })
@@ -139,4 +142,123 @@ test('embed queue drains only after a kick and backs off when the service fails'
     assert.equal(index.vectorCoverage(), 1)
     assert.equal(queue.failures, 0)
   } finally { await queue.dispose(); index.close() }
+})
+
+test('status observes real batches, retry backoff, recovery and disabled background without making requests', async t => {
+  const index = new FuzzyIndex(':memory:').open()
+  const config = { semantic: true, embeddingEnabled: true, background: true, warmup: 'gentle', coverageThreshold: 0.9 }
+  let calls = 0, reject
+  const embedder = {
+    available: true, fingerprint: 'fp', ensureLoaded: async () => {},
+    embedBatch: async texts => {
+      if (++calls === 1) return new Promise((_, fail) => { reject = fail })
+      return texts.map(() => new Float32Array([1, 0]))
+    },
+  }
+  const deps = { index: () => index, getEmbedder: () => embedder, getConfig: () => config }
+  const queue = new EmbedQueue(deps)
+  const api = createSearchApi({ ...deps, embedQueue: queue })
+  const status = async () => statusResultSchema.parse(await api.status())
+  const job = async () => (await status()).vectorization
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100000 })
+  const advance = async ms => { t.mock.timers.tick(ms); await new Promise(resolve => setImmediate(resolve)) }
+  try {
+    assert.equal((await job()).state, 'empty')
+    index.appendEvents({ id: 's' }, Array.from({length: 17}, (_, i) => user(i, 'private-message-' + i)))
+    queue.kick()
+    assert.equal((await job()).state, 'waiting')
+    assert.equal(calls, 0)
+    await advance(3000)
+    assert.equal((await job()).state, 'running')
+    assert.equal((await job()).active, 16)
+    queue.kick()
+    await advance(4000)
+    assert.equal(calls, 1, 'new events and status reads never overlap a running batch')
+    reject(new EmbeddingError('HTTP 401 · 错误码 30014 · API Key 无效'))
+    await queue.running
+    const failed = await job()
+    assert.equal(failed.state, 'failed')
+    assert.equal(failed.active, 0)
+    assert.match(failed.error, /401.*30014/)
+    assert.equal(failed.nextAt, Date.now() + 30000)
+    assert.equal(failed.pending, 17)
+    assert.doesNotMatch(JSON.stringify(await status()), /private-message/)
+    await advance(30000)
+    assert.equal((await status()).semantic.ready, true)
+    const between = await job()
+    assert.equal(between.state, 'waiting')
+    assert.equal(between.pending, 1)
+    assert.equal(between.error, undefined)
+    assert.equal(between.nextAt, Date.now() + 10000)
+    await advance(10000)
+    assert.equal((await job()).state, 'complete')
+    assert.equal((await job()).lastCompletedAt, Date.now())
+    assert.equal((await job()).nextAt, undefined)
+    config.background = false
+    embedder.fingerprint = 'new-space'
+    queue.reset()
+    assert.equal((await job()).state, 'manual')
+    assert.equal((await status()).vectors, 0, 'previous model is not counted after settings change')
+    assert.equal(index.stats().vectors, 17, 'status reads do not mutate stored vectors')
+    await advance(3000)
+    assert.equal(calls, 3)
+    embedder.embedBatch = async () => { throw new Error('private-message-from-an-untrusted-error') }
+    await assert.rejects(embedPending(index, embedder, 16, undefined, queue))
+    assert.equal((await job()).state, 'failed')
+    assert.doesNotMatch((await job()).error, /private-message/)
+    assert.equal((await job()).nextAt, undefined)
+    config.semantic = false
+    assert.equal((await job()).state, 'semanticOff')
+    config.embeddingEnabled = false
+    assert.equal((await job()).state, 'off')
+  } finally { await queue.dispose(); index.close() }
+})
+
+test('an obsolete batch cannot put a newly saved configuration into backoff', async () => {
+  const index = new FuzzyIndex(':memory:').open()
+  index.appendEvents({ id: 's' }, [user(0, 'one')])
+  let reject
+  const embedder = { available: true, fingerprint: 'fp', ensureLoaded: async () => {},
+    embedBatch: () => new Promise((_, fail) => { reject = fail }) }
+  const queue = new EmbedQueue({ index: () => index, getEmbedder: () => embedder, getConfig: () => ({ semantic: true }), kickDelayMs: 1 })
+  try {
+    queue.kick()
+    await tick(20)
+    assert.equal(queue.progress.active, 1)
+    queue.reset()
+    embedder.embedBatch = async () => [new Float32Array([1, 0])]
+    reject(new EmbeddingError('old key rejected'))
+    await queue.running
+    await tick(20)
+    assert.equal(queue.failures, 0)
+    assert.equal(queue.progress.error, undefined)
+    assert.equal(index.vectorCoverage(), 1)
+  } finally { await queue.dispose(); index.close() }
+})
+
+test('concurrent warm-up and recall pick different rows and report one active batch', async () => {
+  const index = new FuzzyIndex(':memory:').open()
+  index.appendEvents({ id: 's' }, [user(0, 'first'), user(1, 'second')])
+  const batches = []
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const embedder = { available: true, fingerprint: 'fp', ensureLoaded: async () => {},
+    embedBatch: async texts => {
+      batches.push(texts)
+      await gate
+      return texts.map(() => new Float32Array([1, 0]))
+    } }
+  const queue = new EmbedQueue({ index: () => index, getEmbedder: () => embedder, getConfig: () => ({ semantic: true }) })
+  try {
+    const first = embedPending(index, embedder, 1, undefined, queue)
+    const second = embedPending(index, embedder, 2, undefined, queue)
+    await tick()
+    assert.equal(queue.progress.active, 1)
+    assert.deepEqual(batches, [['first']])
+    release()
+    await Promise.all([first, second])
+    assert.deepEqual(batches, [['first'], ['second']])
+    assert.equal(queue.progress.active, 0)
+    assert.equal(index.vectorCoverage(), 1)
+  } finally { release(); await queue.dispose(); index.close() }
 })

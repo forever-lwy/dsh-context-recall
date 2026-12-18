@@ -5,8 +5,8 @@ import { Loader, Group } from '@deepseek-ai/cordis-plugin-loader'
 import { composeEntries, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
 import { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import { AgentRegistry, agentEvents } from '@deepseek-ai/dsh-agent'
-import { SessionStore, SessionId } from '@deepseek-ai/dsh-session'
-import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createSession, installSessions } from './session-fixture.mjs'
 import { LlmRuntime, LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { createScope } from '@deepseek-ai/dsh-scope'
@@ -34,9 +34,8 @@ async function presetFixture(t) {
   t.after(() => ctx.fiber.dispose())
   await ctx.plugin(Loader, { baseUrl: new URL('../package.json', import.meta.url).href })
   ctx.loader.builtins.group = Group
-  await ctx.plugin(SessionStore)
+  await installSessions(ctx)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(LlmRuntime)
   ctx.llm.registerAdapter(['conversation', 'summary-a', 'summary-b'], new TestAdapter())
   ctx.provide('tokenMeter', {
@@ -44,7 +43,7 @@ async function presetFixture(t) {
     estimateMessage: () => 100,
   })
   await ctx.plugin(AgentPresetRegistry, { default: 'standard' })
-  for (const id of ['standard', 'ptc', 'minimal', 'cordis']) {
+  for (const id of ['standard', 'ptc', 'minimal', 'cordis', 'chat']) {
     const path = fileURLToPath(import.meta.resolve(`@deepseek-ai/dsh-web-app/presets/${id}.patch.yml`))
     const declared = loadOverlayPatches('preset compression test', path)[0].insert[0].config
     const compaction = structuredClone(declared.plugins.find(row => row.id === 'compaction'))
@@ -58,7 +57,7 @@ async function presetFixture(t) {
   const makeAgent = async preset => {
     const scope = createScope(ctx, {})
     await ctx.agentPresets.mount(scope.ctx, preset)
-    const session = ctx.sessions.create(SessionId(`preset-test-${++serial}`))
+    const session = await createSession(ctx, SessionId(`preset-test-${++serial}`))
     const agent = { id: session.id, ctx: scope.ctx, session, options: { provider: 'conversation', model: 'chat' }, status: 'idle' }
     await ctx.agents.register(agent)
     return agent
@@ -75,7 +74,7 @@ async function presetFixture(t) {
   return { ctx, makeAgent, compact }
 }
 
-test('global model reaches actual isolated native engines in all four shipped web preset realms', async t => {
+test('global model reaches actual isolated native engines in all shipped web preset realms', async t => {
   const { ctx, makeAgent, compact } = await presetFixture(t)
   assert.equal(ctx.get('compaction'), undefined, 'web compaction is intentionally absent at root')
   const existing = await makeAgent('standard')
@@ -99,7 +98,7 @@ test('global model reaches actual isolated native engines in all four shipped we
       'fresh tracing facades must not stack wrappers on the same native instance')
   }
   const agents = [existing]
-  for (const preset of ['ptc', 'minimal', 'cordis']) agents.push(await makeAgent(preset))
+  for (const preset of ['ptc', 'minimal', 'cordis', 'chat']) agents.push(await makeAgent(preset))
   for (const agent of agents) {
     const engine = ctx.agentPresets.serviceFor(agent, 'compaction')
     assert.equal(Object.hasOwn(engine, 'summarize'), true, 'awaited agent/created binds before input admission')

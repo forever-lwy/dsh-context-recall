@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { SearchRequest, SearchResult, ReadRequest, ReadResult, StatusResult } from '../remote.js'
+import { translator, useIndexStatus, VectorStatus } from './VectorStatus.js'
 
 export type SearchMode = 'auto' | 'keyword' | 'title' | 'semantic'
 export interface SearchFace {
@@ -49,17 +50,10 @@ function shortPath(cwd: string | undefined): string {
 
 interface Selection { sessionId: string; seq?: number }
 
-/** Translate and interpolate {name} placeholders, whether or not the host does. */
-function translator(t: SearchFace['t']) {
-  return (key: string, params?: Record<string, unknown>) =>
-    String(t(key, params)).replace(/\{(\w+)\}/g, (match, name) => params && name in params ? String(params[name]) : match)
-}
-
 export function SearchPage(props: SearchFace) {
-  const tr = translator(props.t)
-  const t = tr
-  const tRef = useRef(tr)
-  tRef.current = tr
+  const t = translator(props.t)
+  const tRef = useRef(t)
+  tRef.current = t
   const face = useRef(props)
   face.current = props
   const [query, setQuery] = useState('')
@@ -69,7 +63,8 @@ export function SearchPage(props: SearchFace) {
   const [result, setResult] = useState<SearchResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [status, setStatus] = useState<StatusResult | null>(null)
+  const { status, failed } = useIndexStatus(props.status)
+  const [retry, setRetry] = useState(0)
   const [selection, setSelection] = useState<Selection | null>(null)
   const [preview, setPreview] = useState<ReadResult | null>(null)
   const [previewError, setPreviewError] = useState('')
@@ -78,12 +73,6 @@ export function SearchPage(props: SearchFace) {
   const terms = useMemo(() => highlightTerms(result?.query ?? ''), [result?.query])
 
   useEffect(() => { input.current?.focus() }, [])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    face.current.status(controller.signal).then(value => { if (!controller.signal.aborted) setStatus(value) }).catch(() => {})
-    return () => controller.abort()
-  }, [])
 
   useEffect(() => {
     const text = query.trim()
@@ -99,7 +88,7 @@ export function SearchPage(props: SearchFace) {
         })
     }, DEBOUNCE_MS)
     return () => { clearTimeout(timer); controller.abort() }
-  }, [query, mode, cwd, includeArchived])
+  }, [query, mode, cwd, includeArchived, retry])
 
   useEffect(() => {
     if (!selection) { setPreview(null); return }
@@ -123,21 +112,22 @@ export function SearchPage(props: SearchFace) {
     el?.scrollIntoView?.({ block: 'center' })
   }, [preview])
   const choose = (next: Selection) => { setRange({ before: PREVIEW_STEP, after: PREVIEW_STEP }); setSelection(next) }
-  const semantic = result?.semantic ?? status?.semantic
-  const coverage = semantic ? Math.round(semantic.coverage * 100) : 0
+  const semantic = status?.semantic ?? result?.semantic
+  const blocked = mode === 'semantic' && semantic && !semantic.ready
+  const notice = result?.mode === mode && result.query === query.trim() && !busy ? result.notice : undefined
 
   return <section className="dcr-search" aria-label={t('searchTitle')}>
     <header className="dcr-search-head">
       <h2>{t('searchTitle')}</h2>
-      {status && <span className="dcr-hint" data-role="status">{t('indexStatus', { sessions: status.sessions, docs: status.docs })}
-        {status.semantic.enabled ? ` · ${t('vectorCoverage', { coverage })}` : ` · ${t('vectorOff')}`}</span>}
+      {status && <span className="dcr-hint" data-role="status">{t('indexStatus', { sessions: status.sessions, docs: status.docs })}</span>}
     </header>
+    <VectorStatus status={status} failed={failed} t={t} />
     <div className="dcr-search-bar">
       <input ref={input} type="search" data-search="query" value={query} placeholder={t('searchPlaceholder')} aria-label={t('searchPlaceholder')}
         onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setQuery('') }} />
       <div className="dcr-search-modes" role="tablist" aria-label={t('modeLabel')}>
         {MODES.map(value => <button key={value} type="button" role="tab" aria-selected={mode === value} data-mode={value}
-          className={mode === value ? 'active' : ''} onClick={() => setMode(value)}>{tr(`mode${value[0].toUpperCase()}${value.slice(1)}`)}</button>)}
+          className={mode === value ? 'active' : ''} onClick={() => setMode(value)}>{t(`mode${value[0].toUpperCase()}${value.slice(1)}`)}</button>)}
       </div>
       <div className="dcr-search-filters">
         <select data-search="cwd" value={cwd} aria-label={t('workspaceLabel')} onChange={event => setCwd(event.target.value)}>
@@ -148,13 +138,18 @@ export function SearchPage(props: SearchFace) {
           onChange={event => setIncludeArchived(event.target.checked)} /><span>{t('includeArchived')}</span></label>
       </div>
     </div>
-    {mode === 'semantic' && semantic && !semantic.ready && <p className="dcr-hint">{semantic.enabled ? t('semanticNotReady', { coverage }) : t('semanticOff')}</p>}
-    {result?.notice && <p className="dcr-hint" role="status">{result.notice}</p>}
+    {blocked && !notice && <span className="dcr-hint">{semantic.enabled ? t('semanticNotReady') : t('semanticOff')}</span>}
+    {notice && <div className="dcr-notice" role="alert">
+      <span className={result?.semantic.ready ? 'dcr-error' : 'dcr-hint'}>
+        {mode === 'semantic' && !result?.semantic.ready && semantic?.ready ? t('readyAgain') : notice}
+      </span>
+      <button type="button" onClick={() => setRetry(value => value + 1)}>{t('retrySearch')}</button>
+    </div>}
     {error && <p className="dcr-error" role="alert">{error}</p>}
     <div className={`dcr-search-body${selection ? ' with-preview' : ''}`}>
       <ol className="dcr-search-results" aria-busy={busy}>
         {busy && !result && <li className="dcr-hint">{t('searching')}</li>}
-        {result && result.groups.length === 0 && !busy && <li className="dcr-hint" data-role="empty">{t('noResults')}</li>}
+        {result && result.groups.length === 0 && !busy && !(notice && mode === 'semantic') && <li className="dcr-hint" data-role="empty">{t('noResults')}</li>}
         {result?.groups.map(group => <li key={group.sessionId} className={`dcr-result${selection?.sessionId === group.sessionId ? ' selected' : ''}`}>
           <button type="button" className="dcr-result-head" data-session={group.sessionId}
             onClick={() => choose({ sessionId: group.sessionId, seq: group.hits[0]?.seq })}>

@@ -1,7 +1,9 @@
+import { Context } from '@deepseek-ai/cordis'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createSession, installSessions } from './session-fixture.mjs'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { ContextRecallCompaction, summarizeWithGlobalModel, COMPACTION_INSTRUCTION } from '../lib/compaction.js'
 
@@ -30,7 +32,7 @@ function fixture(chunks = textChunks()) {
     messages: Object.freeze([Object.freeze({ role: 'user', content: [{ type: 'text', text: 'Remember exact path /work/example.ts' }] })]),
     tools: Object.freeze([{ name: 'read', description: 'Read', parameters: { type: 'object' } }]),
   }
-  const receiver = { ctx, readSettings: () => ctx.contextRecall.current(), config: {
+  const receiver = { answeredRoute: Promise.resolve({ stateOf: () => ({}) }), ctx, readSettings: () => ctx.contextRecall.current(), config: {
     modelPolicies: [], maxTokens: 4096,
     summarizationProvider: '', summarizationModel: '',
   } }
@@ -151,7 +153,7 @@ test('in-flight call snapshots the configured route before GUI changes', async (
   assert.equal(result.model, 'summary-model')
 })
 
-test('summary failures preserve provider-specific codes and structured facts on rc.3', async () => {
+test('summary failures preserve provider-specific codes and structured facts', async () => {
   const failure = { code: 'PROVIDER_CUSTOM_LIMIT', message: 'Custom limit', status: 429, providerRetryAfterMs: 1500 }
   await assert.rejects(fixture([{ type: 'finish', reason: { kind: 'error', failure } }]).run(), error => {
     assert.equal(error.code, failure.code)
@@ -161,9 +163,12 @@ test('summary failures preserve provider-specific codes and structured facts on 
   })
 })
 
-function transactionFixture(chunks) {
+async function transactionFixture(t, chunks) {
   const f = fixture(chunks)
-  const session = Session.create(SessionId('real-compaction-session'))
+  const host = new Context()
+  t.after(() => host.fiber.dispose())
+  await installSessions(host)
+  const session = await createSession(host, SessionId('real-compaction-session'))
   session.append('turn/start', { turn: 1 })
   const original = session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: 'Very long original history with exact identifiers. '.repeat(100) }],
@@ -182,8 +187,8 @@ function transactionFixture(chunks) {
   return { ...f, session, original, compact: () => backend.compactRegion(original.seq, original.seq, f.agent) }
 }
 
-test('native transaction commits global model attribution and retains original raw log', async () => {
-  const f = transactionFixture(textChunks())
+test('native transaction commits global model attribution and retains original raw log', async t => {
+  const f = await transactionFixture(t, textChunks())
   const result = await f.compact()
   assert.equal(result.shadowedSeqs[0], f.original.seq)
   assert.equal(f.session.eventAt(f.original.seq).data.content[0].text, f.original.data.content[0].text)
@@ -197,8 +202,8 @@ test('native transaction commits global model attribution and retains original r
   assert.ok(!f.session.surface.nodes.includes(f.original.seq))
 })
 
-test('provider failure closes native transaction without replacing any original surface', async () => {
-  const f = transactionFixture([{ type: 'finish', reason: { kind: 'error', failure: { code: 'MODEL_NOT_FOUND', message: 'Missing model' } } }])
+test('provider failure closes native transaction without replacing any original surface', async t => {
+  const f = await transactionFixture(t, [{ type: 'finish', reason: { kind: 'error', failure: { code: 'MODEL_NOT_FOUND', message: 'Missing model' } } }])
   const surface = [...f.session.surface.nodes]
   await assert.rejects(f.compact(), /Missing model/)
   assert.deepEqual(f.session.surface.nodes, surface)

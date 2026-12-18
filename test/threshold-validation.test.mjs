@@ -1,3 +1,4 @@
+import { installSessions } from './session-fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
@@ -10,6 +11,7 @@ class TargetPressureConfigError extends Error {
 
 test('threshold snapshots override every model threshold while preserving native retention, reserves and limits', async () => {
   const ctx = new Context()
+  await installSessions(ctx)
   try {
     const engine = new BasicCompactionEngine(ctx, {
       auto: false, thresholdRatio: 0.8, retainTokens: 1234, headroomTokens: 8192, maxTokens: 4096,
@@ -34,6 +36,7 @@ test('threshold snapshots override every model threshold while preserving native
 
 test('retention validation rejects inherited and exact-model conflicts without rewriting either native policy', async () => {
   const ctx = new Context()
+  await installSessions(ctx)
   try {
     const engine = new BasicCompactionEngine(ctx, {
       auto: false, thresholdRatio: 0.8, retainRatio: 0.3,
@@ -49,6 +52,7 @@ test('retention validation rejects inherited and exact-model conflicts without r
 
 test('settings validator follows actual bound engines and unregisters when bridge unloads', async () => {
   const ctx = new Context()
+  await installSessions(ctx)
   try {
     ctx.provide('agents', { list: () => [], get: () => undefined })
     ctx.provide('agentPresets', { serviceFor: () => undefined })
@@ -80,6 +84,7 @@ test('settings validator follows actual bound engines and unregisters when bridg
 
 test('a newly encountered retention conflict keeps native automatic policy instead of shrinking retained history', async () => {
   const ctx = new Context()
+  await installSessions(ctx)
   try {
     ctx.provide('agents', { list: () => [], get: () => undefined })
     ctx.provide('agentPresets', { serviceFor: () => undefined })
@@ -106,6 +111,7 @@ test('a newly encountered retention conflict keeps native automatic policy inste
 
 async function pressureFailureFixture(pressure) {
   const ctx = new Context()
+  await installSessions(ctx)
   ctx.provide('agents', { list: () => [], get: () => undefined })
   ctx.provide('agentPresets', { serviceFor: () => undefined })
   const engine = new BasicCompactionEngine(ctx, { auto: false, thresholdRatio: 0.8, retainRatio: 0.16 })

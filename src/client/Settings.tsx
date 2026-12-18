@@ -2,11 +2,13 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { configSchema } from '../config.js'
 import type { ConfigData, SaveRequest, SettingsView, TestRequest } from '../remote.js'
 import { zh } from './locales.js'
+import { translator, useIndexStatus, VectorStatus, type ReadStatus } from './VectorStatus.js'
 
 export interface SettingsFace {
   read: (signal: AbortSignal) => Promise<SettingsView>
   save: (request: SaveRequest, signal: AbortSignal) => Promise<SettingsView>
   test: (request: TestRequest, signal: AbortSignal) => Promise<{ dimensions: number; message: string }>
+  status?: ReadStatus
 }
 export interface SettingsProps extends SettingsFace { t?: (key: string) => string }
 
@@ -30,7 +32,7 @@ function thresholdRatio(percent: string): number {
 
 /** Settings stay local until an explicit save. Read/test/save lifetimes follow the mounted page. */
 export function ContextRecallSettings(props: SettingsProps) {
-  const t = props.t ?? ((key: string) => zh[key] ?? key)
+  const t = translator(props.t ?? ((key: string) => zh[key] ?? key))
   const operations = useRef(props)
   operations.current = props
   const [view, setView] = useState<SettingsView | null>(null)
@@ -42,6 +44,9 @@ export function ContextRecallSettings(props: SettingsProps) {
   const [busy, setBusy] = useState<'read' | 'save' | 'test' | null>('read')
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
+  const [testResult, setTestResult] = useState<{ dimensions: number } | { error: string } | null>(null)
+  const testFeedback = useRef<HTMLDivElement>(null)
+  const { status, failed } = useIndexStatus(view ? props.status : undefined, view?.revision)
   const [loadEpoch, setLoadEpoch] = useState(0)
   const active = useRef<AbortController | null>(null)
   const inFlight = useRef(false)
@@ -49,11 +54,15 @@ export function ContextRecallSettings(props: SettingsProps) {
   const prefix = useId()
 
   useEffect(() => {
+    if (testResult) testFeedback.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [testResult])
+
+  useEffect(() => {
     mounted.current = true
     const controller = new AbortController()
     active.current = controller
     inFlight.current = true
-    setBusy('read'); setError(''); setMessage('')
+    setBusy('read'); setError(''); setMessage(''); setTestResult(null)
     void operations.current.read(controller.signal).then(snapshot => {
       if (controller.signal.aborted) return
       setView(snapshot); setDraft(structuredClone(snapshot.config)); setDirty(false)
@@ -68,25 +77,29 @@ export function ContextRecallSettings(props: SettingsProps) {
   }, [loadEpoch])
 
   const update = <Section extends keyof ConfigData>(section: Section, key: keyof ConfigData[Section], value: unknown) => {
+    if (section === 'embedding') setTestResult(null)
     setDraft(previous => previous ? { ...previous, [section]: { ...previous[section], [key]: value } } : previous)
     setDirty(true); setMessage(''); setError('')
   }
-  const changedSecret = (value: string) => { setApiKey(value); setClearApiKey(false); setDirty(true); setMessage(''); setError('') }
-  const parseDraft = (): ConfigData | null => {
-    if (draft?.compression.thresholdRatio !== null && !Number.isFinite(thresholdRatio(thresholdInput))) {
+  const changedSecret = (value: string) => { setApiKey(value); setClearApiKey(false); setDirty(true); setMessage(''); setError(''); setTestResult(null) }
+  const parseDraft = (kind: 'save' | 'test'): ConfigData | null => {
+    if (kind === 'save' && draft?.compression.thresholdRatio !== null && !Number.isFinite(thresholdRatio(thresholdInput))) {
       setError(t('thresholdInvalid'))
       return null
     }
-    const parsed = configSchema.safeParse(draft)
+    const parsed = configSchema.safeParse(kind === 'test' ? { ...view?.config, embedding: draft?.embedding } : draft)
     if (!parsed.success) {
-      setError(t('invalid') + parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; '))
+      const reason = t('invalid') + parsed.error.issues.map(issue => `${issue.path.join('.')} · ${issue.message}`).join(' / ')
+      if (kind === 'test') setTestResult({ error: reason })
+      else setError(reason)
       return null
     }
     return parsed.data
   }
   const perform = async (kind: 'save' | 'test') => {
     if (inFlight.current || !view) return
-    const config = parseDraft()
+    if (kind === 'test') setTestResult(null)
+    const config = parseDraft(kind)
     if (!config) return
     const controller = new AbortController()
     active.current = controller; inFlight.current = true
@@ -100,12 +113,16 @@ export function ContextRecallSettings(props: SettingsProps) {
         setThresholdInput(thresholdPercent(snapshot.config.compression.thresholdRatio))
         setApiKey(''); setClearApiKey(false); setMessage(t('saved'))
       } else {
-        const result = await operations.current.test({ config, ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}) }, controller.signal)
+        const result = await operations.current.test({ config, ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+          ...(clearApiKey ? { clearApiKey: true } : {}) }, controller.signal)
         if (controller.signal.aborted || !mounted.current) return
-        setMessage(`${result.message} (${result.dimensions})`)
+        setTestResult({ dimensions: result.dimensions })
       }
     } catch (reason) {
-      if (!controller.signal.aborted && mounted.current) setError(reason instanceof Error ? reason.message : t('failed'))
+      if (controller.signal.aborted || !mounted.current) return
+      const detail = reason instanceof Error && reason.message ? reason.message : t('failed')
+      if (kind === 'test') setTestResult({ error: detail })
+      else setError(detail)
     } finally {
       if (!controller.signal.aborted && mounted.current) { inFlight.current = false; setBusy(null) }
     }
@@ -179,7 +196,7 @@ export function ContextRecallSettings(props: SettingsProps) {
             </label>
           </div>
           <label className="dcr-toggle"><input data-setting="clearApiKey" type="checkbox" checked={clearApiKey} disabled={!view.credential.writable}
-            onChange={event => { setClearApiKey(event.target.checked); setApiKey(''); setDirty(true); setMessage(''); setError('') }} /><span>{t('clearApiKey')}</span></label>
+            onChange={event => { changedSecret(''); setClearApiKey(event.target.checked) }} /><span>{t('clearApiKey')}</span></label>
           <div className="dcr-grid">
             {field('embedding', 'dimensions', 'dimensions', {min: 0, max: 65536})}
             {field('embedding', 'batchSize', 'batchSize', {min: 1, max: 128})}
@@ -188,8 +205,24 @@ export function ContextRecallSettings(props: SettingsProps) {
             {field('embedding', 'queryPrefix', 'queryPrefix')}{field('embedding', 'documentPrefix', 'documentPrefix')}
           </div>
           {toggle('embedding', 'background', 'background')}
-          <button type="button" data-action="test" onClick={() => void perform('test')}>{busy === 'test' ? t('testing') : t('test')}</button>
+          <div className="dcr-test">
+            <button type="button" data-action="test" onClick={() => void perform('test')}>{t('test')}</button>
+            {busy === 'test' && <div role="status" className="dcr-feedback" data-state="running"><span className="dcr-indicator" aria-hidden="true" />{t('testing')}</div>}
+            {testResult && ('error' in testResult
+              ? <div ref={testFeedback} role="alert" className="dcr-feedback dcr-error" data-state="failed">
+                  <strong><span aria-hidden="true">✕ </span>{t('testFailed')}</strong>
+                  <span>{testResult.error}</span>
+                </div>
+              : <div ref={testFeedback} role="status" className="dcr-feedback dcr-success" data-state="success">
+                  <strong><span aria-hidden="true">✓ </span>{t('testSuccess')}</strong>
+                  <span>{t('testedDimensions', { dimensions: testResult.dimensions })}</span>
+                </div>)}
+          </div>
           <small className="dcr-hint">{t('testHelp')}</small>
+          {props.status && <div className="dcr-live">
+            <strong>{t('savedIndex')}</strong>
+            <VectorStatus status={status} failed={failed} t={t} />
+          </div>}
         </fieldset>
         <fieldset disabled={busy !== null}>
           <legend>{t('recall')}</legend>{toggle('recall', 'semantic', 'semantic')}

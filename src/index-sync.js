@@ -12,6 +12,7 @@
 //   indexed, in small batches with pauses, and backs off exponentially when the
 //   online service fails. With nothing pending it holds no timer at all.
 import { INDEXED_EVENT_TYPES } from './fuzzy-index.js'
+import { checkDimension, embeddingFailure, EmbeddingError } from './embedding.js'
 
 const nextTick = () => new Promise(resolve => setImmediate(resolve))
 
@@ -185,6 +186,42 @@ const PACE = {
 const RETRY_BASE_MS = 30_000
 const RETRY_MAX_MS = 30 * 60_000
 
+/** Select pending rows inside the same queue for background and on-demand work. */
+export function embedPending(index, embedder, limit, signal, queue) {
+  const progress = queue?.progress
+  const run = () => embedBatch(index, embedder, limit, signal, progress)
+  return queue ? queue.runBatch(run) : run()
+}
+
+async function embedBatch(index, embedder, limit, signal, progress) {
+  try {
+    signal?.throwIfAborted()
+    if (progress?.obsolete) return 0
+    await embedder.ensureLoaded()
+    if (progress?.obsolete) return 0
+    index.setVectorSpace(embedder.fingerprint)
+    const pending = index.pendingVectors(limit)
+    if (!pending.length) return 0
+    if (progress) progress.active = pending.length
+    const vectors = await embedder.embedBatch(pending.map(row => row.text), signal)
+    signal?.throwIfAborted()
+    if (progress?.obsolete || index.vectorSpace !== embedder.fingerprint) return 0
+    checkDimension(vectors[0].length, index.dim)
+    try { index.storeVectors(pending.map((row, i) => ({ rowid: row.rowid, vec: vectors[i] }))) }
+    catch { throw new EmbeddingError('向量生成成功，但写入本地索引失败。请检查磁盘空间和索引权限。') }
+    if (progress) {
+      progress.error = undefined
+      progress.lastCompletedAt = Date.now()
+    }
+    return pending.length
+  } catch (error) {
+    if (progress && !signal?.aborted) progress.error = embeddingFailure(error)
+    throw error
+  } finally {
+    if (progress) progress.active = 0
+  }
+}
+
 export class EmbedQueue {
   /**
    * @param {object} options
@@ -199,26 +236,35 @@ export class EmbedQueue {
     this.kickDelayMs = options.kickDelayMs ?? 3_000
     this.timer = null
     this.running = null
+    this.runBatch = createExclusive()
     this.failures = 0
+    this.progress = { active: 0 }
+    this.nextAt = undefined
     this.disposed = false
   }
 
   /** Something was indexed (or the embedding config changed): embed soon. */
   kick() {
-    if (this.disposed || this.failures > 0) return
+    if (this.disposed || this.failures > 0 || this.running) return
     this.#schedule(this.kickDelayMs)
   }
 
   #schedule(delayMs) {
     if (this.disposed || this.timer !== null) return
+    this.nextAt = Date.now() + delayMs
     this.timer = setTimeout(() => {
       this.timer = null
-      this.running = this.#drain().finally(() => { this.running = null })
+      this.nextAt = undefined
+      const progress = this.progress
+      this.running = this.#drain(progress).finally(() => {
+        this.running = null
+        if (progress !== this.progress) this.kick()
+      })
     }, delayMs)
     this.timer.unref?.()
   }
 
-  async #drain() {
+  async #drain(progress) {
     if (this.disposed) return
     const config = this.options.getConfig()
     if (!config.semantic || config.background === false) return
@@ -227,27 +273,17 @@ export class EmbedQueue {
     if (!index || !embedder || !embedder.available) return
     const pace = PACE[config.warmup] ?? PACE.gentle
     try {
-      await embedder.ensureLoaded()
-      if (this.disposed) return
-      index.setVectorSpace(embedder.fingerprint)
-      const pending = index.pendingVectors(pace.batch)
-      if (pending.length === 0) {
-        this.failures = 0
-        return
-      }
-      const vectors = await embedder.embedBatch(pending.map(p => p.text))
-      if (this.disposed) return
-      // The vector space may have changed during network IO.
-      if (index.vectorSpace === embedder.fingerprint) {
-        index.storeVectors(pending.map((p, i) => ({ rowid: p.rowid, vec: vectors[i] })))
-      }
+      const count = await embedPending(index, embedder, pace.batch, undefined, this)
+      if (this.disposed || progress !== this.progress) return
       this.failures = 0
-      this.#schedule(pace.pauseMs)
+      progress.error = undefined
+      if (count) this.#schedule(pace.pauseMs)
     } catch (error) {
-      if (this.disposed) return
+      if (this.disposed || progress !== this.progress) return
+      progress.error = embeddingFailure(error)
       this.failures += 1
       const delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (this.failures - 1))
-      try { this.options.log?.(`embedding paused ${Math.round(delay / 1000)}s: ${error?.message ?? error}`) } catch { /* ignore */ }
+      try { this.options.log?.(`embedding paused ${Math.round(delay / 1000)}s: ${progress.error}`) } catch { /* ignore */ }
       this.#schedule(delay)
     }
   }
@@ -255,6 +291,9 @@ export class EmbedQueue {
   /** Reset backoff after a configuration change and try again soon. */
   reset() {
     this.failures = 0
+    this.progress.obsolete = true
+    this.progress = { active: 0 }
+    this.nextAt = undefined
     if (this.timer !== null) {
       clearTimeout(this.timer)
       this.timer = null
@@ -264,8 +303,10 @@ export class EmbedQueue {
 
   dispose() {
     this.disposed = true
+    this.progress.obsolete = true
     if (this.timer !== null) clearTimeout(this.timer)
     this.timer = null
-    return this.running ?? Promise.resolve()
+    this.nextAt = undefined
+    return Promise.allSettled([this.running, this.runBatch(() => {})])
   }
 }

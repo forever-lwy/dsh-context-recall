@@ -5,6 +5,8 @@ import { FuzzyIndex } from '../lib/fuzzy-index.js'
 import { createSearchApi, snippetAround } from '../lib/search-service.js'
 import { remoteInfo } from '../lib/remote.js'
 import { ContextRecallService } from '../lib/settings.js'
+import { EmbeddingError } from '../lib/embedding.js'
+import { zh } from '../lib/client/locales.js'
 
 const user = (seq, text) => ({ seq, type: 'user/message', time: 1000 + seq, data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
 const reply = (seq, text) => ({ seq, type: 'assistant/message', time: 1000 + seq, data: { message: { content: [{ type: 'text', text }] } } })
@@ -45,6 +47,28 @@ test('search API merges title and full-text matches, filters scope and archive',
     const semantic = await api.search({ query: '备份', mode: 'semantic' })
     assert.equal(semantic.groups.length, 0)
     assert.match(semantic.notice, /未启用在线向量/)
+  } finally { index.close() }
+})
+
+test('search reports specific safe query errors, and only hybrid search falls back to keywords', async () => {
+  const index = fixture()
+  const embedder = { available: true, fingerprint: 'fp', ensureLoaded: async () => {},
+    embed: async () => { throw new EmbeddingError('HTTP 401 · API Key 无效') } }
+  const api = createSearchApi({ index: () => index, getEmbedder: () => embedder, getConfig: () => ({ semantic: true }) })
+  try {
+    index.setVectorSpace('fp')
+    index.storeVectors(index.pendingVectors().map(row => ({ rowid: row.rowid, vec: new Float32Array([1, 0]) })))
+    const hybrid = await api.search({ query: 'nginx' })
+    assert.ok(hybrid.groups.length > 0)
+    assert.match(hybrid.notice, /401.*API Key.*关键词/)
+    const exact = await api.search({ query: 'nginx', mode: 'semantic' })
+    assert.match(exact.notice, /401.*API Key/)
+    assert.doesNotMatch(exact.notice, /关键词/)
+    assert.deepEqual(exact.groups, [])
+    embedder.embed = async () => new Float32Array([1, 0, 0])
+    assert.match((await api.search({ query: 'query' })).notice, /期望 2 维.*3 维/)
+    embedder.embed = async () => { throw new Error('secret upstream body') }
+    assert.doesNotMatch((await api.search({ query: 'query' })).notice, /secret/)
   } finally { index.close() }
 })
 
@@ -107,6 +131,56 @@ after(() => {
 })
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+test('search status refreshes without replaying queries, pauses when hidden and cancels on unmount', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  let calls = 0, searches = 0, latest
+  const props = {
+    t: key => zh[key],
+    search: async ({ query, mode }) => { searches++; return { query, mode, groups: [], semantic: { ready: false } } },
+    status: async signal => {
+      latest = signal
+      const state = ['waiting', 'running', 'failed', 'complete'][calls++]
+      return { sessions: 1, docs: 20, vectors: state === 'complete' ? 20 : 16,
+        semantic: { enabled: true, ready: state === 'complete', coverage: state === 'complete' ? 1 : 0.8 },
+        vectorization: { state, pending: state === 'complete' ? 0 : 4, active: state === 'running' ? 4 : 0,
+          threshold: 0.9, error: state === 'failed' ? 'HTTP 429 · 超出限额' : undefined } }
+    },
+  }
+  const act = fn => React.act(async () => { fn() })
+  const advance = ms => act(() => t.mock.timers.tick(ms))
+  const visibility = value => act(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+    document.dispatchEvent(new window.Event('visibilitychange'))
+  })
+  const info = () => container.querySelector('[data-role=vectorization]')
+  try {
+    await act(() => root.render(React.createElement(SearchPage, props)))
+    assert.match(info().textContent, /等待向量化/)
+    await act(() => Simulate.change(container.querySelector('input[type=search]'), { target: { value: 'query' } }))
+    await advance(1500)
+    assert.match(info().textContent, /正在向量化.*处理 4 段/)
+    await advance(1500)
+    assert.match(info().textContent, /向量化失败.*429/)
+    await visibility('hidden')
+    await advance(30000)
+    assert.equal(calls, 3)
+    await visibility('visible')
+    assert.match(info().textContent, /向量化已完成.*20 \/ 20.*100%/)
+    assert.doesNotMatch(info().textContent, /429/)
+    assert.equal(searches, 1)
+  } finally {
+    await act(() => root.unmount())
+    container.remove()
+    delete document.visibilityState
+  }
+  assert.equal(latest.aborted, true)
+  await advance(30000)
+  assert.equal(calls, 4)
+})
 
 test('search page debounces one request per input, previews hits and opens sessions', async t => {
   const index = fixture()
