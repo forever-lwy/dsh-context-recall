@@ -29,7 +29,7 @@ export declare class ContextRecallService extends TypertRemoteService {
     locate(request: LocateRequest, signal: AbortSignal): Promise<LocateResult>;
     status(request: Record<string, never>, signal: AbortSignal): Promise<StatusResult>;
     /** Observe successful saves; returns the disposer. */
-    onSaved(listener: () => void): () => void;
+    onSaved(listener: (embeddingChanged: boolean) => void): () => void;
     constructor(ctx: Context, store: ConfigStore);
     current(): ConfigData;
     addThresholdValidator(validate: (ratio: number | null) => void): () => void;

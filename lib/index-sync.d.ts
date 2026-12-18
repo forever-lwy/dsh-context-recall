@@ -1,5 +1,7 @@
 /** Serializes async index work; a failed task never blocks the next one. */
 export function createExclusive(): (task: any) => Promise<void>;
+/** Select pending rows inside the same queue for background and on-demand work. */
+export function embedPending(index: any, embedder: any, limit: any, signal: any, queue: any): any;
 export class IndexSync {
     /**
      * @param {object} options
@@ -108,12 +110,17 @@ export class EmbedQueue {
     kickDelayMs: number;
     timer: any;
     running: any;
+    runBatch: (task: any) => Promise<void>;
     failures: number;
+    progress: {
+        active: number;
+    };
+    nextAt: any;
     disposed: boolean;
     /** Something was indexed (or the embedding config changed): embed soon. */
     kick(): void;
     /** Reset backoff after a configuration change and try again soon. */
     reset(): void;
-    dispose(): any;
+    dispose(): Promise<[PromiseSettledResult<any>, PromiseSettledResult<void>]>;
     #private;
 }

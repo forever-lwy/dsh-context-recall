@@ -3,6 +3,9 @@ export type EmbeddingConfig = ConfigData['embedding'];
 export declare class EmbeddingError extends Error {
     constructor(message: string);
 }
+/** Untrusted provider bodies, transport errors and credential exceptions may contain keys or input. */
+export declare function embeddingFailure(error: unknown): string;
+export declare function checkDimension(actual: number, expected?: number): void;
 export declare function vectorFingerprint(config: EmbeddingConfig): string;
 /** Normalize and validate before any vectors can enter the persistent index. */
 export declare function normalizeVector(value: unknown, dimension?: number): Float32Array;

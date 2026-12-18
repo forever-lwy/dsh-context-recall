@@ -6,8 +6,8 @@ import { Loader, Group } from '@deepseek-ai/cordis-plugin-loader'
 import { loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
 import { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import { AgentRegistry, agentEvents } from '@deepseek-ai/dsh-agent'
-import { SessionStore, SessionId } from '@deepseek-ai/dsh-session'
-import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createSession, installSessions } from './session-fixture.mjs'
 import { LlmRuntime, LlmAdapter, createUserMessage, createMessage, CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { registerCompressionBridge } from '../lib/compaction.js'
@@ -36,9 +36,8 @@ async function pressureFixture(t, nativeConfig = {}, originalNodeTokens = 1000) 
   t.after(() => ctx.fiber.dispose())
   await ctx.plugin(Loader, {baseUrl: new URL('../package.json', import.meta.url).href})
   ctx.loader.builtins.group = Group
-  await ctx.plugin(SessionStore)
+  await installSessions(ctx)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(LlmRuntime)
   const adapter = new CapacityAdapter()
   ctx.llm.registerAdapter(['conversation', 'summary'], adapter)
@@ -54,7 +53,7 @@ async function pressureFixture(t, nativeConfig = {}, originalNodeTokens = 1000) 
     estimateMessage: () => 100,
   })
   await ctx.plugin(AgentPresetRegistry, {default: 'standard'})
-  for (const id of ['standard', 'ptc', 'minimal', 'cordis']) {
+  for (const id of ['standard', 'ptc', 'minimal', 'cordis', 'chat']) {
     const path = fileURLToPath(import.meta.resolve(`@deepseek-ai/dsh-web-app/presets/${id}.patch.yml`))
     const declared = loadOverlayPatches('threshold integration', path)[0].insert[0].config
     const group = structuredClone(declared.plugins.find(row => row.id === 'compaction'))
@@ -65,7 +64,7 @@ async function pressureFixture(t, nativeConfig = {}, originalNodeTokens = 1000) 
   }
   let serial = 0
   const makeAgent = async (preset = 'standard', requestMaxTokens) => {
-    const session = ctx.sessions.create(SessionId(`threshold-${++serial}`))
+    const session = await createSession(ctx, SessionId(`threshold-${++serial}`))
     const agent = {id: session.id, session, options: {provider: 'conversation', model: 'chat'}, status: 'idle'}
     // Agent event carriers key by the Agent identity itself. The real factory
     // creates its scope under that same identity before mounting the preset.
@@ -86,7 +85,7 @@ async function pressureFixture(t, nativeConfig = {}, originalNodeTokens = 1000) 
     return agent
   }
   const summaries = agent => agent.session.snapshotEvents().filter(event => event.type === 'compaction/summary')
-  const step = agent => agentEvents(ctx, agent).waterfall('agent/pre-step', {turn: 5, step: 1, messages: [], signal: new AbortController().signal}, async () => [])
+  const step = agent => agentEvents(ctx, agent).waterfall('agent/pre-step', {turn: 5, step: 1, modelSelection: agent.options, messages: [], signal: new AbortController().signal}, async () => [])
   const bridge = async getCompression => ctx.plugin({
     inject: ['agents', 'agentPresets'], apply: child => { registerCompressionBridge(child, () => ({compression: getCompression()})) },
   })

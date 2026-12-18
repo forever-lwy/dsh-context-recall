@@ -1,3 +1,5 @@
+import { ModelController } from '@deepseek-ai/dsh-api-settings-controller'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -8,9 +10,9 @@ import { Context, symbols } from '@deepseek-ai/cordis'
 import Loader, { Group } from '@deepseek-ai/cordis-plugin-loader'
 import { composeEntries, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
 import { SessionController } from '@deepseek-ai/dsh-api-session-controller'
-import { SessionStore, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createSession, installSessions } from './session-fixture.mjs'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
-import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import SessionQuerySqlite from '@deepseek-ai/dsh-session-query-sqlite'
 import { TypertRegistry } from '@deepseek-ai/dsh-typert-registry'
 import { TypertGatewayService } from '@deepseek-ai/dsh-api-gateway'
@@ -65,13 +67,15 @@ test('enabling and disabling the real isolated bundle preserves native SessionCo
   process.env.DSH_HOME = directory
   const ctx = new Context()
   try {
-    for (const service of [TypertRegistry, SessionStore, AgentRegistry, SessionProjectionRegistry, LlmRuntime]) await ctx.plugin(service)
+    await installSessions(ctx)
+    for (const service of [TypertRegistry, AgentRegistry, LlmRuntime]) await ctx.plugin(service)
     await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false })
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     ctx.llm.registerAdapter(['synthetic-activation'], new CatalogAdapter())
     ctx.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'synthetic-activation', model: 'small' }) })
     ctx.provide('attachments', { imageLimits: { maxImageBytes: 1048576 } })
-    ctx.provide('fs', {})
+    ctx.provide('fs', { resolve: async path => path, processPath: path => path })
     ctx.provide('fileReferences', {})
     ctx.provide('workingDirectory', {})
     ctx.provide('workspaceRegistry', { archivedSessionIds: [], list: () => [] })
@@ -84,10 +88,11 @@ test('enabling and disabling the real isolated bundle preserves native SessionCo
     new HostConnectionService(ctx, [], {})
     await ctx.plugin(FileUploads)
     new TypertGatewayService(ctx, {})
+    await ctx.plugin(ModelController)
     const peer = ctx.connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' })
     const handler = ctx.connection.createSharedFetchHandler('/api')
     const readCatalog = async () => {
-      const method = 'session/modelCatalog'
+      const method = 'models/catalog'
       const response = await handler.fetch(new Request(`http://localhost/api/${method}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'client-request', rpcId: randomUUID(), method, payload: { args: {} } }),
@@ -109,7 +114,7 @@ test('enabling and disabling the real isolated bundle preserves native SessionCo
     await new Promise(resolve => setImmediate(resolve))
     const originalImport = loader.import.bind(loader)
     // Keep production module identities, replacing only bare module resolution
-    // with these already imported, exact rc.5 exports in the isolated test host.
+    // with these already imported, exact SDK exports in the isolated test host.
     loader.import = (name, ...args) => name === '@forever-lwy/dsh-context-recall' ? Plugin
       : name === '@deepseek-ai/dsh-session-query-sqlite' ? { default: SessionQuerySqlite } : originalImport(name, ...args)
     ctx.provide('dshHomePath', path => join(directory, path))
@@ -150,14 +155,16 @@ test('session controller reloads with recall installed; HTTP list/create work wi
   process.env.DSH_HOME = directory
   const ctx = new Context()
   try {
-    for (const service of [TypertRegistry, SessionStore, AgentRegistry, SessionProjectionRegistry, LlmRuntime]) await ctx.plugin(service)
+    await installSessions(ctx)
+    for (const service of [TypertRegistry, AgentRegistry, LlmRuntime]) await ctx.plugin(service)
     await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: false })
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentLoop, {})
     ctx.llm.registerAdapter(['synthetic-recovery'], new CatalogAdapter())
     ctx.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'synthetic-recovery', model: 'small' }) })
     ctx.provide('attachments', { imageLimits: { maxImageBytes: 1048576 } })
-    ctx.provide('fs', {})
+    ctx.provide('fs', { resolve: async path => path, processPath: path => path })
     ctx.provide('fileReferences', {})
     ctx.provide('workingDirectory', {})
     ctx.provide('workspaceRegistry', { archivedSessionIds: [], list: () => [] })
@@ -167,6 +174,7 @@ test('session controller reloads with recall installed; HTTP list/create work wi
     ctx.provide('commands', { registerFileReceiptResolver: () => () => {} })
     new HostConnectionService(ctx, [], {})
     new TypertGatewayService(ctx, {})
+    await ctx.plugin(ModelController)
     const peer = ctx.connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' })
     const handler = ctx.connection.createSharedFetchHandler('/api')
     const rpc = async (method, args = {}, expectUnavailable = false) => {
@@ -178,13 +186,13 @@ test('session controller reloads with recall installed; HTTP list/create work wi
       assert.equal(response.status, 200)
       return response.json()
     }
-    const retained = ['retained-session-one', 'retained-session-two'].map(id => {
-      const session = ctx.sessions.create(SessionId(id))
+    const retained = await Promise.all(['retained-session-one', 'retained-session-two'].map(async id => {
+      const session = await createSession(ctx, SessionId(id))
       session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: `Original retained history ${id}` }], source: { kind: 'user' },
       }), { surfaceOp: 'append' })
       return { session, events: session.snapshotEvents() }
-    })
+    }))
     for (const { session, events } of retained) {
       const handle = await ctx.sessionPersistence.create(session.header)
       await handle.append(events)
@@ -209,8 +217,8 @@ test('session controller reloads with recall installed; HTTP list/create work wi
     await loader.root.update(nativeRows)
     await loader.await()
     assert.equal(loader.resolve('session-controller').fiber.state, 2)
-    assert.equal(unwrapReply(await rpc('session/modelCatalog')).groups[0].models[0].id, 'small')
-    // Exercise the actual rc.5 service, not a prototype method borrowed onto a
+    assert.equal(unwrapReply(await rpc('models/catalog')).groups[0].models[0].id, 'small')
+    // Exercise the actual SDK service, not a prototype method borrowed onto a
     // plain object: caller-bound service tracing changes callback identities.
     await loader.update('session-controller', { disabled: true })
     await loader.await()
@@ -219,7 +227,7 @@ test('session controller reloads with recall installed; HTTP list/create work wi
     // 0.2.2 fixed the rc.5 duplicate file-upload resolver: a controller-only
     // reload now recovers by itself, with and without the recall bundle.
     assert.equal(loader.resolve('session-controller').fiber.state, 2)
-    assert.equal(unwrapReply(await rpc('session/modelCatalog')).groups[0].models[0].id, 'small')
+    assert.equal(unwrapReply(await rpc('models/catalog')).groups[0].models[0].id, 'small')
     const bundleRows = composeEntries([loadOverlayPatches('recovery-test', patchFile)])
     await loader.root.update([...nativeRows, ...bundleRows])
     await loader.await()
@@ -238,7 +246,7 @@ test('session controller reloads with recall installed; HTTP list/create work wi
     await loader.update('session-controller', { disabled: false })
     await loader.await()
     assert.equal(loader.resolve('session-controller').fiber.state, 2)
-    assert.equal(unwrapReply(await rpc('session/modelCatalog')).groups[0].models[0].id, 'small')
+    assert.equal(unwrapReply(await rpc('models/catalog')).groups[0].models[0].id, 'small')
     const before = unwrapReply(await rpc('session/list', { _request: {} }))
     for (const { session } of retained) assert.ok(before.items.some(item => item.sessionId === session.id))
     const created = unwrapReply(await rpc('session/create', { request: { cwd: directory } }))

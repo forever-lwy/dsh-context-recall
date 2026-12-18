@@ -35,6 +35,7 @@ async function mount(t, options = {}) {
   const container = document.createElement('div'); document.body.appendChild(container)
   const root = createRoot(container), reads = [], saves = [], tests = []
   const props = {
+    status: options.status,
     read: signal => { reads.push(signal); return options.read?.(signal) ?? Promise.resolve(snapshot()) },
     save: (request,signal) => { saves.push({request,signal}); return options.save?.(request,signal) ?? Promise.resolve({...snapshot(), config: request.config, revision: 4}) },
     test: (request,signal) => { tests.push({request,signal}); return options.test?.(request,signal) ?? Promise.resolve({dimensions: 1536,message:'Connected'}) },
@@ -138,7 +139,50 @@ test('tests use unsaved connection and secret, do not persist settings or discar
   assert.equal(ui.tests[0].request.apiKey,'test-only-value')
   assert.equal(ui.saves.length,0)
   assert.equal(ui.field('apiKey').value,'test-only-value')
-  assert.match(ui.container.textContent,/Connected \(1536\)/)
+  assert.match(ui.container.querySelector('.dcr-test [role=status]').textContent, /✓.*连接成功.*1536 维/)
+  await ui.change('apiKey','replacement')
+  assert.equal(ui.container.querySelector('.dcr-test [role=status]'), null)
+})
+
+test('test indicator stays by the button through loading, failure, invalid draft and retry', async t => {
+  const pending = deferred()
+  let calls = 0
+  const ui = await mount(t, { test: () => ++calls === 1 ? pending.promise : Promise.resolve({ dimensions: 1024 }) })
+  await ui.click('test')
+  const near = ui.container.querySelector('[data-action=test]').parentElement
+  assert.match(near.querySelector('[role=status]').textContent, /测试中/)
+  await ui.flush(() => pending.reject(new Error('HTTP 401 · 错误码 30014 · API Key 无效')))
+  assert.match(near.querySelector('[role=alert]').textContent, /连接失败.*401.*30014.*API Key/)
+  await ui.change('embedding.baseURL', 'invalid')
+  assert.equal(near.querySelector('[role=alert]'), null)
+  await ui.click('test')
+  assert.match(near.querySelector('[role=alert]').textContent, /连接失败.*baseURL/)
+  assert.equal(calls, 1)
+  await ui.change('embedding.baseURL', 'https://example.test/v1')
+  await ui.change('compression.provider', 'unfinished')
+  await ui.click('test')
+  assert.match(near.querySelector('[role=status]').textContent, /连接成功.*1024 维/)
+  assert.equal(near.querySelector('[role=alert]'), null)
+  assert.equal(ui.saves.length, 0)
+})
+
+test('saved index failure stays separate from testing a new draft and clears on save', async t => {
+  let calls = 0
+  const ui = await mount(t, {status: async () => ({
+    docs: 1306, vectors: 1154, semantic: { enabled: true, coverage: 1154/1306, ready: false },
+    vectorization: { state: ++calls === 1 ? 'failed' : 'waiting', active: 0, pending: 152, threshold: 0.9,
+      nextAt: Date.now() + 30000, error: calls === 1 ? 'HTTP 401 · API Key 无效' : undefined },
+  })})
+  const state = () => ui.container.querySelector('[data-role=vectorization]').textContent
+  assert.match(state(), /向量化失败.*自动重试.*1154 \/ 1306.*88.36%.*待处理 152 段.*90%.*401/)
+  await ui.change('apiKey', 'replacement')
+  await ui.click('test')
+  assert.match(ui.container.querySelector('.dcr-test').textContent, /连接成功/)
+  assert.match(state(), /401/)
+  await ui.submit()
+  assert.doesNotMatch(state(), /401/)
+  assert.match(state(), /等待向量化/)
+  assert.equal(ui.reads.length, 1)
 })
 
 test('revision conflict keeps all edits and secret for retry; clearing is explicit', async t => {

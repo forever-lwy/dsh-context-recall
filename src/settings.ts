@@ -5,7 +5,7 @@ import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typer
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { ConfigStore, ConfigConflict } from './store.js'
-import { OnlineEmbedder } from './embedding.js'
+import { OnlineEmbedder, embeddingFailure } from './embedding.js'
 import { remoteInfo, saveSchema, testSchema, searchRequestSchema, readRequestSchema, locateRequestSchema, type LocateRequest, type LocateResult, type SettingsView, type SaveRequest, type TestRequest,
   type SearchRequest, type SearchResult, type ReadRequest, type ReadResult, type StatusResult } from './remote.js'
 
@@ -22,7 +22,7 @@ declare module '@deepseek-ai/cordis' { interface Context { contextRecall: Contex
 export class ContextRecallService extends TypertRemoteService {
   private saves: Promise<unknown> = Promise.resolve()
   private readonly thresholdValidators = new Set<(ratio: number | null) => void>()
-  private readonly savedListeners = new Set<() => void>()
+  private readonly savedListeners = new Set<(embeddingChanged: boolean) => void>()
   private searchApi: SearchApi | null = null
   /** Attach the search page API; returns the detacher. */
   attachSearch(api: SearchApi): () => void {
@@ -71,7 +71,7 @@ export class ContextRecallService extends TypertRemoteService {
     return this.requireSearch().status()
   }
   /** Observe successful saves; returns the disposer. */
-  onSaved(listener: () => void): () => void {
+  onSaved(listener: (embeddingChanged: boolean) => void): () => void {
     this.savedListeners.add(listener)
     return () => { this.savedListeners.delete(listener) }
   }
@@ -125,6 +125,7 @@ export class ContextRecallService extends TypertRemoteService {
       try { await this.ctx.llm.resolveModelInfo(request.config.compression.provider, request.config.compression.model, signal) }
       catch { throw new RemoteError('gateway/bad-request', '压缩模型不可用，请先在 dsh 模型设置中配置该提供方与模型。', {}) }
     }
+    const previous = this.store.current()
     const ref = credentialRef(request.config.embedding.apiKeyRef)
     if (request.apiKey !== undefined || request.clearApiKey) {
       if (!(await this.ctx.credentials.describe(ref)).writable) throw new RemoteError('gateway/bad-request', '当前凭据来源不可写，请更换凭据引用。', {})
@@ -140,7 +141,10 @@ export class ContextRecallService extends TypertRemoteService {
       if (error instanceof ConfigConflict) throw new RemoteError('gateway/bad-request', error.message, {})
       throw new RemoteError('gateway/internal', '保存失败，请重新加载核对配置和凭据后重试。', {})
     }
-    for (const listener of this.savedListeners) { try { listener() } catch { /* listeners never fail a save */ } }
+    const embeddingChanged = !!(request.apiKey || request.clearApiKey)
+      || JSON.stringify(previous.embedding) !== JSON.stringify(request.config.embedding)
+      || previous.recall.semantic !== request.config.recall.semantic || previous.recall.warmup !== request.config.recall.warmup
+    for (const listener of this.savedListeners) { try { listener(embeddingChanged) } catch { /* listeners never fail a save */ } }
     return this.get({}, new AbortController().signal)
   }
   @Remote
@@ -148,7 +152,7 @@ export class ContextRecallService extends TypertRemoteService {
     const parsed = testSchema.safeParse(request)
     if (!parsed.success) throw new RemoteError('gateway/bad-request', '向量测试参数无效。', {})
     const embedder = new OnlineEmbedder({...parsed.data.config.embedding, enabled: true},
-      async () => parsed.data.apiKey ?? this.resolveKey(parsed.data.config.embedding.apiKeyRef))
+      async () => parsed.data.clearApiKey ? undefined : parsed.data.apiKey ?? this.resolveKey(parsed.data.config.embedding.apiKeyRef))
     const cancel = () => { void embedder.dispose() }
     signal.addEventListener('abort', cancel, {once: true})
     try {
@@ -156,7 +160,7 @@ export class ContextRecallService extends TypertRemoteService {
       const vector = await embedder.embed('connection test')
       return {dimensions: vector.length, message: `连接成功，向量维度 ${vector.length}。测试未发送会话历史。`}
     } catch (error) {
-      throw new RemoteError('gateway/bad-request', error instanceof Error && error.name === 'EmbeddingError' ? error.message : '向量连接测试已取消或失败。', {})
+      throw new RemoteError('gateway/bad-request', embeddingFailure(error), {})
     } finally { signal.removeEventListener('abort', cancel); await embedder.dispose() }
   }
 }

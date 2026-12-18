@@ -82,6 +82,41 @@ test('disposal aborts active request and prevents queued network calls', async (
   assert.ok(await one instanceof Error); assert.ok(await two instanceof Error); assert.equal(calls, 1)
 })
 
+test('actionable errors whitelist HTTP codes and never echo credentials, documents or provider messages', async () => {
+  const secret = 'private-api-key'
+  const message = 'secret-document ' + secret
+  for (const [status, data, expected] of [
+    [401, { code: 30014, message }, /HTTP 401.*30014.*API Key/],
+    [429, { error: { code: 'insufficient_quota', message } }, /429.*额度/],
+    [429, { error: { code: secret, message } }, /429.*频繁/],
+    [403, { code: 'x'.repeat(10000) }, /403.*权限/],
+    [503, { message }, /503.*不可用/],
+    [200, { data: [{ index: 0, embedding: [1, 1] }] }, /期望 3 维.*返回 2 维/],
+  ]) {
+    const embedder = new OnlineEmbedder(config({ dimensions: 3 }), async () => secret, async () => Response.json(data, { status }))
+    await assert.rejects(embedder.embed('secret-document'), error => {
+      assert.match(error.message, expected)
+      assert.doesNotMatch(error.message, /secret-document|private-api-key|https:|Bearer/)
+      return true
+    })
+    await embedder.dispose()
+  }
+})
+
+test('request errors distinguish DNS, timeout and credential access failures', async () => {
+  for (const [error, expected] of [
+    [new Error('secret', { cause: { code: 'ENOTFOUND' } }), /DNS/],
+    [new DOMException('secret', 'TimeoutError'), /超时.*30 秒/],
+  ]) {
+    const embedder = new OnlineEmbedder(config(), async () => undefined, async () => { throw error })
+    await assert.rejects(embedder.embed('q'), expected)
+    await embedder.dispose()
+  }
+  const embedder = new OnlineEmbedder(config(), async () => { throw new Error('secret') }, async () => assert.fail('unexpected IO'))
+  await assert.rejects(embedder.embed('q'), /无法读取向量服务凭据/)
+  await embedder.dispose()
+})
+
 test('input length limit bounds uploads but does not alter retained source documents', async () => {
   const text = '汉'.repeat(500); let inputs
   const embedder = new OnlineEmbedder(config({maxInputChars: 128}), async () => undefined, async (_url, options) => {

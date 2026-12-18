@@ -4,6 +4,7 @@
 //
 // The page belongs to the user, so it is not bound by the AI access settings.
 import { stripText, extractEventText } from './fuzzy-index.js'
+import { checkDimension, embeddingFailure } from './embedding.js'
 
 const MAX_HITS_PER_SESSION = 5
 const SNIPPET_CHARS = 180
@@ -32,7 +33,8 @@ export function snippetAround(text, query, maxChars = SNIPPET_CHARS) {
  * @param {object} deps
  * @param {() => import('./fuzzy-index.js').FuzzyIndex | null} deps.index
  * @param {() => any} deps.getEmbedder - OnlineEmbedder or null
- * @param {() => {semantic?: boolean, coverageThreshold?: number}} deps.getConfig
+ * @param {() => {semantic?: boolean, embeddingEnabled?: boolean, background?: boolean, coverageThreshold?: number}} deps.getConfig
+ * @param {import('./index-sync.js').EmbedQueue} [deps.embedQueue]
  * @param {{flush(): Promise<any>, lastReconcile?: object|null}} [deps.sync]
  * @param {() => readonly string[] | undefined} [deps.archivedIds]
  * @param {(id: string) => Promise<{events: object[]}>} [deps.readSession]
@@ -50,12 +52,14 @@ export function createSearchApi(deps) {
       if (Array.isArray(ids)) index.setArchived(ids)
     } catch { /* archive flags stay as last known */ }
   }
-  const semanticState = index => {
+  const semanticState = (index, stats) => {
     const config = deps.getConfig()
     const embedder = config.semantic ? deps.getEmbedder() : null
-    const coverage = index.vectorCoverage()
+    // A new model invalidates old vectors even before the first scheduled write.
+    const changedSpace = !!embedder && embedder.fingerprint !== index.vectorSpace
+    const coverage = changedSpace ? 0 : stats ? (stats.docs ? stats.vectors / stats.docs : 1) : index.vectorCoverage()
     const ready = Boolean(embedder && embedder.available && coverage >= (config.coverageThreshold ?? 0.9))
-    return { embedder, coverage, ready, enabled: Boolean(config.semantic && embedder) }
+    return { config, embedder, coverage, ready, changedSpace, enabled: Boolean(config.semantic && embedder) }
   }
 
   async function search(request, signal) {
@@ -99,17 +103,21 @@ export function createSearchApi(deps) {
     let semanticError
     if (mode === 'semantic' || (mode === 'auto' && semantic.ready)) {
       if (!semantic.ready) {
-        semanticError = semantic.enabled ? '语义索引尚未就绪（向量覆盖率不足或服务不可用）。' : '未启用在线向量，无法进行语义检索。'
+        if (!semantic.enabled) semanticError = semantic.config.embeddingEnabled
+          ? '已关闭语义检索，请在回忆设置中启用。' : '未启用在线向量，无法进行语义检索。'
+        else semanticError = semantic.embedder.available
+          ? '向量覆盖率尚未达到检索要求，可先使用全文检索。' : '向量服务当前不可用。'
       } else {
         try {
           await semantic.embedder.ensureLoaded()
           signal?.throwIfAborted?.()
           index.setVectorSpace(semantic.embedder.fingerprint)
           const qVec = await semantic.embedder.embed(query, signal)
+          checkDimension(qVec.length, index.dim)
           for (const hit of index.semanticSearch(qVec, Math.min(limit * 4, 200), scope)) addHit(hit, 'semantic')
         } catch (error) {
           if (signal?.aborted) throw error
-          semanticError = '语义检索暂时失败，已显示关键词结果。'
+          semanticError = `语义检索失败 · ${embeddingFailure(error)}${mode === 'auto' ? ' 已回退到关键词检索。' : ''}`
         }
       }
     }
@@ -192,13 +200,26 @@ export function createSearchApi(deps) {
   async function status() {
     const index = requireIndex()
     const stats = index.stats()
-    const semantic = semanticState(index)
+    const semantic = semanticState(index, stats)
+    const { config, enabled } = semantic
+    const vectors = semantic.changedSpace ? 0 : stats.vectors
+    const pending = stats.docs - vectors
+    const { active = 0, error, lastCompletedAt } = deps.embedQueue?.progress ?? {}
+    const state = !enabled ? (config.embeddingEnabled ? 'semanticOff' : 'off')
+      : !stats.docs ? 'empty' : !pending ? 'complete' : active ? 'running'
+      : error ? 'failed' : config.background === false ? 'manual' : 'waiting'
     const last = deps.sync?.lastReconcile ?? null
     return {
       ok: true,
       sessions: stats.sessions,
       docs: stats.docs,
-      vectors: stats.vectors,
+      vectors,
+      vectorization: {
+        state, pending, active: enabled ? active : 0, threshold: config.coverageThreshold ?? 0.9,
+        error: state === 'failed' ? error : undefined,
+        nextAt: enabled && pending && config.background !== false ? deps.embedQueue?.nextAt : undefined,
+        lastCompletedAt: enabled ? lastCompletedAt : undefined,
+      },
       semantic: { enabled: semantic.enabled, ready: semantic.ready, coverage: semantic.coverage },
       lastReconcileAt: last?.at ?? undefined,
       workspaces: index.workspaces().map(row => ({ cwd: row.cwd, sessions: row.sessions })),

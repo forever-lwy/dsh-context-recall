@@ -12,7 +12,7 @@
 // apply } — the loader mounts this package through a patch row
 // `- id: recall / name: dsh-recall`.
 import { FuzzyIndex, recallIndexPath, stripText } from './fuzzy-index.js'
-import { IndexSync, EmbedQueue, createExclusive } from './index-sync.js'
+import { IndexSync, EmbedQueue, createExclusive, embedPending } from './index-sync.js'
 import { defineRecallTool } from './recall-tool.js'
 
 /** Semantic index is used only once at least this fraction of docs are embedded. */
@@ -148,13 +148,7 @@ export async function runRecall(sessionQuery, args, exec, services = {}) {
       let semHits = []
       if (services.embedder && services.embedder.available && services.semanticEnabled !== false) {
         try {
-          await services.embedder.ensureLoaded()
-          services.fuzzy.setVectorSpace(services.embedder.fingerprint)
-          const pending = services.fuzzy.pendingVectors(services.semanticBudget ?? 48)
-          if (pending.length > 0) {
-            const vecs = await services.embedder.embedBatch(pending.map((p) => p.text), services.signal)
-            services.fuzzy.storeVectors(pending.map((p, i) => ({ rowid: p.rowid, vec: vecs[i] })))
-          }
+          await embedPending(services.fuzzy, services.embedder, services.semanticBudget ?? 48, services.signal, services.embedQueue)
           if (services.fuzzy.vectorCoverage() >= (services.config?.coverageThreshold ?? SEMANTIC_READY_COVERAGE)) {
             const qVec = await services.embedder.embed(query, services.signal)
             semHits = services.fuzzy.semanticSearch(qVec, limit * 3, { sessionId: fuzzySessionId, cwd: fuzzyCwd })
@@ -313,13 +307,7 @@ async function detailSessionHits(sessionQuery, query, limit, sessionId, services
       let semHits = []
       if (services.embedder && services.embedder.available && services.semanticEnabled !== false) {
         try {
-          await services.embedder.ensureLoaded()
-          services.fuzzy.setVectorSpace(services.embedder.fingerprint)
-          const pending = services.fuzzy.pendingVectors(services.semanticBudget ?? 48)
-          if (pending.length > 0) {
-            const vecs = await services.embedder.embedBatch(pending.map((p) => p.text), services.signal)
-            services.fuzzy.storeVectors(pending.map((p, i) => ({ rowid: p.rowid, vec: vecs[i] })))
-          }
+          await embedPending(services.fuzzy, services.embedder, services.semanticBudget ?? 48, services.signal, services.embedQueue)
           if (services.fuzzy.vectorCoverage() >= (services.config?.coverageThreshold ?? SEMANTIC_READY_COVERAGE)) {
             const qVec = await services.embedder.embed(query, services.signal)
             semHits = services.fuzzy.semanticSearch(qVec, limit * 3, { sessionId })
@@ -619,7 +607,7 @@ export function applyRecall(ctx, getConfig, getEmbedder, options = {}) {
     const index = getFuzzy()
     if (index && embedder?.fingerprint) index.setVectorSpace(embedder.fingerprint)
     return {
-      fuzzy: index, sync, embedder, config,
+      fuzzy: index, sync, embedder, embedQueue, config,
       semanticEnabled: config.semantic,
       semanticBudget: config.warmup === 'gentle' ? 16 : 48,
     }

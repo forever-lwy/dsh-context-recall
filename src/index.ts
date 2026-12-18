@@ -43,16 +43,23 @@ export async function apply(ctx: Context): Promise<void> {
     const config = settings.current()
     return {...config.recall, semantic: config.embedding.enabled && config.recall.semantic, background: config.embedding.background}
   }, getEmbedder)
-  // A saved embedding configuration may enable vectors or change their space.
-  ctx.effect(() => settings.onSaved(() => recall.embedQueue.reset()), 'context-recall: embedding config watcher')
+  // Retire requests using an old key or model. Unrelated saves keep the current progress and backoff.
+  ctx.effect(() => settings.onSaved(changed => {
+    if (!changed) return
+    void embedder?.dispose()
+    embedder = null
+    recall.embedQueue.reset()
+  }), 'context-recall: embedding config watcher')
   const api = createSearchApi({
     index: recall.index,
     getEmbedder: () => getEmbedder(),
     getConfig: () => {
       const config = settings.current()
-      return {semantic: config.embedding.enabled && config.recall.semantic, coverageThreshold: config.recall.coverageThreshold}
+      return {semantic: config.embedding.enabled && config.recall.semantic, embeddingEnabled: config.embedding.enabled,
+        background: config.embedding.background, coverageThreshold: config.recall.coverageThreshold}
     },
     sync: recall.sync,
+    embedQueue: recall.embedQueue,
     archivedIds: () => readArchivedIds(ctx),
     readSession: (id: string) => (ctx as any).sessionQuery.readSession(id),
   })

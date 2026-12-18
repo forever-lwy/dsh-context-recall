@@ -36,10 +36,12 @@ export async function apply(ctx: Context): Promise<void> {
   }, 'context-recall: styles')
   const t = ctx.locale.bind(namespace)
   ctx.inject(['remote.contextRecall'], (remoteCtx: Context) => {
+    const status: SearchFace['status'] = signal => readIndexStatus(remoteCtx.remote, signal)
     const face: SettingsFace = {
       read: signal => readSettings(remoteCtx.remote, signal),
       save: (request, signal) => saveSettings(remoteCtx.remote, request, signal),
       test: (request, signal) => testEmbedding(remoteCtx.remote, request, signal),
+      status,
     }
     remoteCtx.slots.inject('settings.section', () => remoteCtx.slots.register({
       name: 'settings.section', id: 'context-recall', order: 35, label: () => t('nav'),
@@ -48,7 +50,7 @@ export async function apply(ctx: Context): Promise<void> {
     const search: SearchFace = {
       search: (request, signal) => searchSessions(remoteCtx.remote, request, signal),
       read: (request, signal) => readSessionText(remoteCtx.remote, request, signal),
-      status: signal => readIndexStatus(remoteCtx.remote, signal),
+      status,
       open: (sessionId, seq) => openSession(ctx, sessionId, seq === undefined ? undefined : async () => {
         const found = await locateMessage(remoteCtx.remote, { sessionId, seq })
         return found.ok && found.turn !== undefined ? { turn: found.turn, text: found.text } : null

@@ -4,12 +4,13 @@ import { FuzzyIndex } from '../lib/fuzzy-index.js'
 import { applyRecall, runRecall, buildEvents, buildAnchorText, corpusServices, schemaValue } from '../lib/recall.js'
 import { IndexSync } from '../lib/index-sync.js'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, SessionStore, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createSession, installSessions } from './session-fixture.mjs'
 import { SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 const message = (seq, text, type = 'user/message') => ({ seq, type, time: 1000 + seq,
@@ -139,7 +140,7 @@ test('event aggregation honors GUI gap/count and bounded snippets', () => {
   assert.equal(buildEvents(hits, '数据库', { eventGap: 1, maxEvents: 1 })[0].hitCount, 1)
 })
 
-test('rc.5 block-array summaries and original user fragments build anchors', async () => {
+test('block-array summaries and original user fragments build anchors', async () => {
   const text = await buildAnchorText(query, 'one', { data: { summary: [{ type: 'text', text: '使用专用压缩模型' }], shadowedRange: { start: 0, end: 2 } } })
   assert.match(text, /摘要:使用专用压缩模型/)
   assert.match(text, /保留原始日志/)
@@ -182,11 +183,10 @@ test('anchor lifetime, live GUI toggle and full detail rendering', async () => {
   } finally { await Promise.all(cleanup.map(fn => fn())) }
 })
 
-test('real rc.5 query/persistence reads and system prompt assembly honor ported interfaces', async () => {
+test('real query/persistence reads and system prompt assembly honor ported interfaces', async () => {
   const ctx = new Context()
-  const cold = Session.create(SessionId('persisted-recall'), [], {
-    version: 4, id: SessionId('persisted-recall'), createdAt: 1000, cwd: '/work/cold', isSeeded: false,
-  })
+  await installSessions(ctx)
+  const cold = await createSession(ctx, SessionId('persisted-recall'), { cwd: '/work/cold', createdAt: 1000 }, true)
   const coldMessage = cold.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '持久会话中的数据库原始内容\n完整换行' }] }), { surfaceOp: 'append' })
   let handlesClosed = 0
   class ReadOnlyPersistence extends SessionPersistence {
@@ -201,9 +201,9 @@ test('real rc.5 query/persistence reads and system prompt assembly honor ported 
   }
   const fuzzy = new FuzzyIndex(':memory:').open()
   try {
-    const fibers = [ctx.plugin(SessionStore), ctx.plugin(ReadOnlyPersistence), ctx.plugin(SessionQueryEngine), ctx.plugin(SystemPrompt), ctx.plugin(ToolRuntime), ctx.plugin(NativeToolExecutor)]
+    const fibers = [ctx.plugin(ReadOnlyPersistence), ctx.plugin(SessionQueryEngine), ctx.plugin(SystemPrompt), ctx.plugin(ToolRuntime), ctx.plugin(NativeToolRegistry)]
     await Promise.all(fibers.map(fiber => fiber.await()))
-    const live = ctx.sessions.create(SessionId('live-recall'), { meta: { cwd: '/work/live' } })
+    const live = await createSession(ctx, SessionId('live-recall'), { cwd: '/work/live' })
     const liveEvent = live.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '实时会话数据库内容' }] }), { surfaceOp: 'append' })
     const sync = new IndexSync({ index: () => fuzzy, ...corpusServices(ctx) })
     sync.observe(live, liveEvent)
@@ -222,7 +222,7 @@ test('real rc.5 query/persistence reads and system prompt assembly honor ported 
     const recallFiber = ctx.plugin({ name: 'recall-integration-fixture', inject: ['tools', 'sessions', 'sessionQuery', 'sessionPersistence', 'systemPrompt'],
       apply: child => { applyRecall(child, () => ({ semantic: false, anchor: true, anchorRounds: 3 }), () => null, { autoStart: false }) } })
     await recallFiber.await()
-    ctx.emit('session/event', live, { type: 'compaction/summary', data: { summary: [{ type: 'text', text: '来自真实提示组装的压缩锚点' }] } })
+    ctx.emit('session/event', live, { seq: liveEvent.seq, type: 'compaction/summary', data: { summary: [{ type: 'text', text: '来自真实提示组装的压缩锚点' }] } })
     await new Promise(resolve => setImmediate(resolve))
     const assembly = await ctx.systemPrompt.assemble({ agent: { session: live } })
     assert.match(assembly.contexts.find(context => context.name === 'context-recall-anchor').text, /真实提示组装/)

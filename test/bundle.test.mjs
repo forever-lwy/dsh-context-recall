@@ -7,15 +7,15 @@ import { tmpdir } from 'node:os'
 import { dirname, resolve, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { composeEntries, loadOverlayPatches } from '@deepseek-ai/dsh-app-boot'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, symbols } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Group from '@deepseek-ai/cordis-plugin-group'
-import { SessionStore, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { createSession, installSessions } from './session-fixture.mjs'
 import { createUserMessage, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { SqliteSessionQueryEngine } from '@deepseek-ai/dsh-session-query-sqlite'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
-import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { TypertRegistry } from '@deepseek-ai/dsh-typert-registry'
@@ -23,13 +23,13 @@ import { TypertRegistry } from '@deepseek-ai/dsh-typert-registry'
 const require = createRequire(import.meta.url)
 const project = fileURLToPath(new URL('../', import.meta.url))
 
-// These are the actual pinned rc.5 distribution files, not copied composition
+// These are the actual pinned SDK distribution files, not copied composition
 // fixtures: a test must see both the web host plane and its isolated presets.
 function officialLayers() {
   return ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'].flatMap(name => {
     const manifestPath = require.resolve(name + '/package.json')
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    assert.equal(manifest.version, '0.2.2-rc.3')
+    assert.equal(manifest.version, '0.3.0-rc.2')
     const patches = manifest.dsh.bundle.patch
     return (Array.isArray(patches) ? patches : [patches]).map(path =>
       loadOverlayPatches('context-recall-test', resolve(dirname(manifestPath), path)))
@@ -71,7 +71,7 @@ test('web host compaction is disabled while every shipped preset owns its isolat
   const after = composeEntries([...layers, loadOverlayPatches('context-recall-test', resolve(project, 'cordis.patch.yml'))])
   assert.equal(entriesInGroups(before).find(row => row.id === 'compaction-basic').disabled, true)
   const presets = before.filter(row => row.name === '@deepseek-ai/dsh-agent-preset')
-  assert.deepEqual(presets.map(row => row.config.id).sort(), ['cordis', 'minimal', 'ptc', 'standard'])
+  assert.deepEqual(presets.map(row => row.config.id).sort(), ['chat', 'cordis', 'minimal', 'ptc', 'standard'])
   for (const preset of presets) {
     const groups = preset.config.plugins.filter(row => row.group && row.isolate?.compaction)
     assert.equal(groups.length, 1, preset.config.id)
@@ -83,7 +83,7 @@ test('web host compaction is disabled while every shipped preset owns its isolat
   }
 })
 
-test('rc.5 name in a non-insert patch asserts identity rather than replacing a module', () => {
+test('name in a non-insert patch asserts identity rather than replacing a module', () => {
   const warnings = []
   const rows = composeEntries([
     [{insert: [{id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', disabled: true}]}],
@@ -103,20 +103,20 @@ test('bundle private query remains isolated through actual Loader activation and
     await ctx.plugin(Loader)
     ctx.loader.builtins.group = Group
     stage = 'session store'
-    await ctx.plugin(SessionStore)
+    await installSessions(ctx)
     stage = 'host query'
     await ctx.plugin(SqliteSessionQueryEngine, {path: ':memory:', openAt: 'never'})
     const hostQuery = ctx.sessionQuery
     // Service reads return caller-bound proxies, so identity is the owning
     // implementation record rather than one contextual facade.
-    const hostProvider = () => ctx.reflect.store[ctx.root[Context.isolate].sessionQuery]
+    const hostProvider = () => ctx.sessionQuery[symbols.original]
     const originalProvider = hostProvider()
     let pluginQuery
     ctx.loader.builtins.queryWitness = {
       inject: ['sessionQuery'],
       apply: child => { pluginQuery = child.sessionQuery },
     }
-    const session = ctx.sessions.create(SessionId('private-query-lifecycle'))
+    const session = await createSession(ctx, SessionId('private-query-lifecycle'))
     session.append('turn/start', {turn: 1})
     session.append('user/message', createUserMessage({content: [{type: 'text', text: 'isolationmarker preserves exact history'}], source: {kind: 'user'}}), {surfaceOp: 'append'})
 
@@ -165,15 +165,15 @@ test('actual bundled feature publishes recall and global GUI service from inside
       describe: async () => ({configured: false, writable: true}),
       resolve: async () => undefined,
     })
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
+    await installSessions(ctx)
+
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SystemPrompt, {includeHarnessIdentity: false, includeRuntimeContext: false})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(SqliteSessionQueryEngine, {path: ':memory:', openAt: 'never'})
-    const hostProvider = () => ctx.reflect.store[ctx.root[Context.isolate].sessionQuery]
+    const hostProvider = () => ctx.sessionQuery[symbols.original]
     const originalProvider = hostProvider()
     const patches = loadOverlayPatches('context-recall-test', resolve(project, 'cordis.patch.yml'))
     const entries = composeEntries([patches])

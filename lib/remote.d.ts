@@ -158,6 +158,7 @@ export declare const testSchema: z.ZodObject<{
         }, z.core.$strict>>;
     }, z.core.$strict>;
     apiKey: z.ZodOptional<z.ZodString>;
+    clearApiKey: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strict>;
 export type TestRequest = z.infer<typeof testSchema>;
 export declare const searchRequestSchema: z.ZodObject<{
@@ -244,6 +245,24 @@ export declare const statusResultSchema: z.ZodObject<{
         coverage: z.ZodNumber;
     }, z.core.$strip>;
     lastReconcileAt: z.ZodOptional<z.ZodNumber>;
+    vectorization: z.ZodOptional<z.ZodObject<{
+        state: z.ZodEnum<{
+            off: "off";
+            manual: "manual";
+            semanticOff: "semanticOff";
+            empty: "empty";
+            waiting: "waiting";
+            running: "running";
+            failed: "failed";
+            complete: "complete";
+        }>;
+        pending: z.ZodNumber;
+        active: z.ZodNumber;
+        threshold: z.ZodNumber;
+        error: z.ZodOptional<z.ZodString>;
+        nextAt: z.ZodOptional<z.ZodNumber>;
+        lastCompletedAt: z.ZodOptional<z.ZodNumber>;
+    }, z.core.$strip>>;
     workspaces: z.ZodArray<z.ZodObject<{
         cwd: z.ZodString;
         sessions: z.ZodNumber;
@@ -432,4 +451,13 @@ export declare const readIndexStatus: (remote: any, signal?: AbortSignal) => Pro
         sessions: number;
     }[];
     lastReconcileAt?: number | undefined;
+    vectorization?: {
+        state: "off" | "manual" | "semanticOff" | "empty" | "waiting" | "running" | "failed" | "complete";
+        pending: number;
+        active: number;
+        threshold: number;
+        error?: string | undefined;
+        nextAt?: number | undefined;
+        lastCompletedAt?: number | undefined;
+    } | undefined;
 }>;

@@ -4,7 +4,8 @@ export function snippetAround(text: any, query: any, maxChars?: number): string;
  * @param {object} deps
  * @param {() => import('./fuzzy-index.js').FuzzyIndex | null} deps.index
  * @param {() => any} deps.getEmbedder - OnlineEmbedder or null
- * @param {() => {semantic?: boolean, coverageThreshold?: number}} deps.getConfig
+ * @param {() => {semantic?: boolean, embeddingEnabled?: boolean, background?: boolean, coverageThreshold?: number}} deps.getConfig
+ * @param {import('./index-sync.js').EmbedQueue} [deps.embedQueue]
  * @param {{flush(): Promise<any>, lastReconcile?: object|null}} [deps.sync]
  * @param {() => readonly string[] | undefined} [deps.archivedIds]
  * @param {(id: string) => Promise<{events: object[]}>} [deps.readSession]
@@ -14,8 +15,11 @@ export function createSearchApi(deps: {
     getEmbedder: () => any;
     getConfig: () => {
         semantic?: boolean;
+        embeddingEnabled?: boolean;
+        background?: boolean;
         coverageThreshold?: number;
     };
+    embedQueue?: import("./index-sync.js").EmbedQueue | undefined;
     sync?: {
         flush(): Promise<any>;
         lastReconcile?: object | null;
@@ -89,6 +93,15 @@ export function createSearchApi(deps: {
         sessions: import("node:sqlite").SQLOutputValue;
         docs: import("node:sqlite").SQLOutputValue;
         vectors: import("node:sqlite").SQLOutputValue;
+        vectorization: {
+            state: string;
+            pending: any;
+            active: number;
+            threshold: number;
+            error: any;
+            nextAt: any;
+            lastCompletedAt: any;
+        };
         semantic: {
             enabled: boolean;
             ready: boolean;

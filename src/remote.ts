@@ -12,7 +12,7 @@ export const viewSchema = z.object({
 export type SettingsView = z.infer<typeof viewSchema>
 export const saveSchema = z.object({config: configSchema, expectedRevision: z.number().int().nonnegative(), apiKey: z.string().trim().min(1).max(16384).optional(), clearApiKey: z.boolean().optional()}).strict()
 export type SaveRequest = z.infer<typeof saveSchema>
-export const testSchema = z.object({config: configSchema, apiKey: z.string().trim().min(1).max(16384).optional()}).strict()
+export const testSchema = saveSchema.omit({ expectedRevision: true })
 export type TestRequest = z.infer<typeof testSchema>
 const testResultSchema = z.object({ dimensions: z.number().int().positive(), message: z.string() })
 
@@ -49,9 +49,16 @@ export const readResultSchema = z.object({
   hasBefore: z.boolean().optional(), hasAfter: z.boolean().optional(),
 })
 export type ReadResult = z.infer<typeof readResultSchema>
+const vectorizationSchema = z.object({
+  state: z.enum(['off', 'semanticOff', 'empty', 'manual', 'waiting', 'running', 'failed', 'complete']),
+  pending: z.number().int().nonnegative(), active: z.number().int().nonnegative(),
+  threshold: z.number(), error: z.string().optional(),
+  nextAt: z.number().optional(), lastCompletedAt: z.number().optional(),
+})
 export const statusResultSchema = z.object({
   ok: z.boolean(), sessions: z.number().int(), docs: z.number().int(), vectors: z.number().int(),
   semantic: semanticSchema, lastReconcileAt: z.number().optional(),
+  vectorization: vectorizationSchema.optional(),
   workspaces: z.array(z.object({ cwd: z.string(), sessions: z.number().int() })),
 })
 export type StatusResult = z.infer<typeof statusResultSchema>

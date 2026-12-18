@@ -25,7 +25,7 @@ class CatalogAdapter extends LlmAdapter {
   async *stream() { throw new Error('Settings tests must not generate model output') }
 }
 
-test('compiled GUI reads and saves through actual rc.5 HTTP Remote transport with credentials and conflicts', async t => {
+test('compiled GUI reads, tests and saves through HTTP Remote transport with credentials and conflicts', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'context-recall-remote-'))
   const host = new Context()
   const client = new Context()
@@ -96,6 +96,8 @@ test('compiled GUI reads and saves through actual rc.5 HTTP Remote transport wit
 
   const config = initial.config
   config.compression = { provider: 'synthetic-provider', model: 'summary-small' }
+  const changes = []
+  const stopChanges = service.onSaved(changed => changes.push(changed))
   const secret = 'synthetic-test-key-do-not-return'
   const saved = await face.save({ config, expectedRevision: initial.revision, apiKey: secret }, signal)
   assert.equal(saved.revision, initial.revision + 1)
@@ -106,6 +108,44 @@ test('compiled GUI reads and saves through actual rc.5 HTTP Remote transport wit
   assert.ok([...credentials.values()].includes(secret))
   assert.equal(saved.config.compression.thresholdRatio, null, 'older clients inherit the native policy')
 
+  // Exercise the browser bundle, the actual Remote codec and the embedding adapter together.
+  const outgoing = []
+  const mock = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    outgoing.push({ url, auth: init.headers.Authorization, input: JSON.parse(init.body).input })
+    if (init.headers.Authorization === 'Bearer draft-test-key') {
+      return Response.json({ data: [{ index: 0, embedding: [1, 0, 0] }] })
+    }
+    return Response.json({ code: 30014, message: `Token is invalid. Echo: ${secret}` }, { status: 401 })
+  })
+  const draft = structuredClone(config)
+  draft.embedding.baseURL = 'https://test.invalid/v1'
+  await assert.rejects(face.test({ config: draft }, signal), error => {
+    assert.match(error.message, /HTTP 401.*30014.*API Key/)
+    assert.equal(error.message.includes(secret), false)
+    return true
+  })
+  assert.equal((await face.test({ config: draft, apiKey: 'draft-test-key' }, signal)).dimensions, 3)
+  await assert.rejects(face.test({ config: draft, clearApiKey: true }, signal), /未提供 API Key/)
+  mock.mock.restore()
+  assert.deepEqual(outgoing.map(row => row.auth), [`Bearer ${secret}`, 'Bearer draft-test-key', undefined])
+  assert.ok(outgoing.every(row => row.url === 'https://test.invalid/v1/embeddings' && row.input.length === 1 && row.input[0] === 'connection test'))
+  assert.equal(store.revision(), saved.revision)
+  assert.deepEqual([...credentials.values()], [secret])
+  const detach = service.attachSearch({
+    status: async () => ({ ok: true, sessions: 3, docs: 20, vectors: 16, workspaces: [],
+      semantic: { enabled: true, ready: false, coverage: 0.8 },
+      vectorization: { state: 'failed', active: 0, pending: 4, threshold: 0.9, error: 'HTTP 401 · 错误码 30014', nextAt: 123456 } }),
+  })
+  const search = registrations.find(entry => entry.options.name === 'main').options.inject()
+  for (const surface of [face, search]) {
+    const status = await surface.status(signal)
+    assert.equal(status.vectorization.pending, 4)
+    assert.equal(status.vectorization.nextAt, 123456)
+    assert.match(status.vectorization.error, /401.*30014/)
+    assert.equal(JSON.stringify(status).includes(secret), false)
+  }
+  detach()
+
   await assert.rejects(face.save({ config, expectedRevision: initial.revision }, signal), /其他窗口修改/)
   assert.equal((await face.read(signal)).revision, saved.revision)
   const invalid = structuredClone(config)
@@ -114,6 +154,8 @@ test('compiled GUI reads and saves through actual rc.5 HTTP Remote transport wit
   assert.equal((await face.read(signal)).revision, saved.revision)
   config.compression.thresholdRatio = 0.575
   const custom = await face.save({ config, expectedRevision: saved.revision }, signal)
+  assert.deepEqual(changes, [true, false], 'only the saved key resets embedding failures; tests and compression edits do not')
+  stopChanges()
   assert.equal(custom.config.compression.thresholdRatio, 0.575)
   assert.equal((await face.read(signal)).config.compression.thresholdRatio, 0.575)
   assert.equal(JSON.parse(await readFile(store.path, 'utf8')).config.compression.thresholdRatio, 0.575)
