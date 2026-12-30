@@ -5,7 +5,7 @@ import type { ResolvedConfig } from '@deepseek-ai/dsh-compaction-basic'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import { BlockAssembler, LlmError, contentHasImage } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, GenerateOptions, Message, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, RequestMessage, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type {} from './settings.js'
 import type { ConfigData } from './config.js'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -54,7 +54,8 @@ export const COMPACTION_INSTRUCTION = [
 
 export interface SummaryInput {
   readonly tools?: readonly ToolSchema[]
-  readonly messages: readonly Message[]
+  readonly messages: readonly RequestMessage[]
+  readonly inputTokens: number
 }
 
 export interface SummaryOutput {
@@ -257,7 +258,7 @@ export function registerCompressionBridge(ctx: Context, getConfig: () => Pick<Co
         }
         return originalPressure.call(this, agent, trigger, signal)
       }
-      // The supported rc.5 entry point reads policy from this.config before its
+      // The supported 0.4.0-rc.2 entry point reads policy from this.config before its
       // first await. A per-call receiver gives it one immutable override while
       // keeping native instance fields/caches and transaction methods intact.
       const receiver = Object.create(this) as NativeSummaryHook
@@ -298,7 +299,10 @@ export function registerCompressionBridge(ctx: Context, getConfig: () => Pick<Co
     ctx.on('agent-preset/selected', sessionId => { const agent = ctx.agents.get(sessionId); if (agent) bindAgent(agent) }),
     // Rebind a preset engine hot-replaced while its Agent remains alive.
     ctx.on('agent/pre-step', (payload, next) => { bindAgent(payload.agent); return next() }, { prepend: true }),
-    ctx.on('agent/request-error', (payload, next) => { bindAgent(payload.agent); return next() }, { prepend: true }),
+    ctx.on('agent/request-finish', (payload, next) => {
+      if (payload.reason.kind === 'error') bindAgent(payload.agent)
+      return next()
+    }, { prepend: true }),
     // Cordis publishes isolated realms through this lifecycle event too. This
     // covers a hot-reloaded backend followed immediately by manual /compact.
     ctx.on('internal/service', (name, value) => { if (name === 'compaction') bind(value) }, { global: true }),
