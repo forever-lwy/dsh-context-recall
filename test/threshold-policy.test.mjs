@@ -48,7 +48,8 @@ async function pressureFixture(t, nativeConfig = {}, originalNodeTokens = 1000) 
     measure: session => {
       const events = new Map(session.snapshotEvents().map(event => [event.seq, event]))
       const nodes = session.surface.nodes.map(seq => ({seq, tokens: events.get(seq)?.type === 'compaction/summary' ? 100 : originalNodeTokens, heuristicTokens: originalNodeTokens}))
-      return {nodes, totalTokens: nodes.reduce((sum, node) => sum + node.tokens, 0)}
+      const surfaceTokens = nodes.reduce((sum, node) => sum + node.tokens, 0)
+      return {nodes, surfaceTokens, totalTokens: surfaceTokens}
     },
     estimateMessage: () => 100,
   })
@@ -58,14 +59,14 @@ async function pressureFixture(t, nativeConfig = {}, originalNodeTokens = 1000) 
     const declared = loadOverlayPatches('threshold integration', path)[0].insert[0].config
     const group = structuredClone(declared.plugins.find(row => row.id === 'compaction'))
     group.config = group.config.filter(row => row.name === '@deepseek-ai/dsh-compaction-basic')
-    group.config[0].config = {auto: true, thresholdRatio: 0.8, headroomTokens: 0, maxTokens: 1024,
-      retainRatio: 0.16, compactionRetries: 0, ...nativeConfig}
+    group.config[0].config = {auto: true, thresholdRatio: 0.8, headroomTokens: 0, maxTokens: 1024, minSummaryTokens: 512,
+      retainRatio: 0.16, ...nativeConfig}
     await ctx.agentPresets.register({id, plugins: [group]})
   }
   let serial = 0
   const makeAgent = async (preset = 'standard', requestMaxTokens) => {
     const session = await createSession(ctx, SessionId(`threshold-${++serial}`))
-    const agent = {id: session.id, session, options: {provider: 'conversation', model: 'chat'}, status: 'idle'}
+    const agent = {id: session.id, session, model: {current: () => agent.options}, options: {provider: 'conversation', model: 'chat'}, status: 'idle'}
     // Agent event carriers key by the Agent identity itself. The real factory
     // creates its scope under that same identity before mounting the preset.
     const scope = createScope(ctx, agent)
@@ -81,7 +82,8 @@ async function pressureFixture(t, nativeConfig = {}, originalNodeTokens = 1000) 
       session.append('turn/end', {turn, reason: {kind: 'completed'}})
     }
     session.append('turn/start', {turn: 5})
-    await ctx.agents.register(agent)
+    ctx.effect(() => ctx.agents.enter(agent), 'test agent')
+    await ctx.agents.announce(agent)
     return agent
   }
   const summaries = agent => agent.session.snapshotEvents().filter(event => event.type === 'compaction/summary')
@@ -149,12 +151,12 @@ test('inherit and plugin removal restore native automatic thresholds without rep
   assert.equal(f.summaries(another).length, 0, 'native 80% is restored after plugin removal')
 })
 
-test('configured percentage remains capped by native output reservation and compaction headroom', async t => {
+test('configured percentage remains capped by native compaction headroom', async t => {
   const f = await pressureFixture(t, {headroomTokens: 12000})
   const agent = await f.makeAgent('standard', 1000)
   await f.bridge(() => ({provider: '', model: '', thresholdRatio: 0.9}))
   await f.step(agent)
-  assert.equal(f.summaries(agent).length, 1, 'native remaining-capacity threshold 7000 takes precedence over 90%=18000')
+  assert.equal(f.summaries(agent).length, 1, 'native remaining-capacity threshold 8000 takes precedence over 90%=18000')
 })
 
 test('an automatic check snapshots its ratio before asynchronous capacity lookup', async t => {
@@ -212,9 +214,9 @@ test('a high automatic ratio preserves native manual compaction and overflow rec
   const overflow = await f.makeAgent('minimal')
   await f.step(overflow)
   assert.equal(f.summaries(overflow).length, 0)
-  const action = await agentEvents(f.ctx, overflow).waterfall('agent/request-error', {
+  const action = await agentEvents(f.ctx, overflow).waterfall('agent/request-finish', {
     turn: 5, step: 1,
-    failure: {code: CONTEXT_WINDOW_EXCEEDED_CODE, message: 'provider-confirmed context overflow'},
+    config: overflow.options, reason: {kind: 'error', failure: {code: CONTEXT_WINDOW_EXCEEDED_CODE, message: 'provider-confirmed context overflow'}},
     signal: new AbortController().signal,
   }, async () => ({kind: 'unhandled'}))
   assert.equal(action.kind, 'retry', 'the native overflow listener must compact despite pressure staying below 99%')

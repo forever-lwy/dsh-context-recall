@@ -59,7 +59,8 @@ async function presetFixture(t) {
     await ctx.agentPresets.mount(scope.ctx, preset)
     const session = await createSession(ctx, SessionId(`preset-test-${++serial}`))
     const agent = { id: session.id, ctx: scope.ctx, session, options: { provider: 'conversation', model: 'chat' }, status: 'idle' }
-    await ctx.agents.register(agent)
+    ctx.effect(() => ctx.agents.enter(agent), 'test agent')
+    await ctx.agents.announce(agent)
     return agent
   }
   const compact = async agent => {

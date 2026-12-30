@@ -18,10 +18,11 @@ function fixture(chunks = textChunks()) {
   const calls = []
   const ctx = {
     contextRecall: { current: () => ({ compression: global }) },
-    llm: { async *stream(options) { calls.push(options); yield* chunks } },
+    llm: { async resolveModelInfo() { return {context: {contextWindow: 20000}} }, async *stream(options) { calls.push(options); yield* chunks } },
   }
   const history = []
   const agent = {
+    model: { current: () => agent.options },
     options: { provider: 'conversation-provider', model: 'conversation-model' },
     session: {
       id: 'session-a', requestHeader: () => ({ config: agent.options }),
@@ -29,11 +30,12 @@ function fixture(chunks = textChunks()) {
     },
   }
   const input = {
+    inputTokens: 1000,
     messages: Object.freeze([Object.freeze({ role: 'user', content: [{ type: 'text', text: 'Remember exact path /work/example.ts' }] })]),
     tools: Object.freeze([{ name: 'read', description: 'Read', parameters: { type: 'object' } }]),
   }
   const receiver = { answeredRoute: Promise.resolve({ stateOf: () => ({}) }), ctx, readSettings: () => ctx.contextRecall.current(), config: {
-    modelPolicies: [], maxTokens: 4096,
+    modelPolicies: [], maxTokens: 4096, minSummaryTokens: 512, summaryToolResultLimits: {},
     summarizationProvider: '', summarizationModel: '',
   } }
   return { ctx, calls, agent, input, history, receiver,
@@ -176,13 +178,12 @@ async function transactionFixture(t, chunks) {
   }), { surfaceOp: 'append' })
   f.agent.session = session
   f.ctx.tokenMeter = {
-    measure: () => ({ nodes: session.surface.nodes.map(seq => ({ seq, tokens: 1000, heuristicTokens: 1000 })), totalTokens: 1000 }),
+    measure: () => ({ nodes: session.surface.nodes.map(seq => ({ seq, tokens: 1000, heuristicTokens: 1000 })), surfaceTokens: 1000, totalTokens: 1000 }),
     estimateMessage: () => 100,
   }
   f.ctx.waterfall = () => false
-  const backend = Object.create(ContextRecallCompaction.prototype)
+  const backend = new ContextRecallCompaction(host, { auto: false, maxTokens: 4096 })
   Object.defineProperty(backend, 'ctx', { value: f.ctx })
-  Object.defineProperty(backend, 'config', { value: f.receiver.config })
   Object.defineProperty(backend, 'readSettings', { value: f.receiver.readSettings })
   return { ...f, session, original, compact: () => backend.compactRegion(original.seq, original.seq, f.agent) }
 }

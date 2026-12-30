@@ -3,7 +3,7 @@ import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic';
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic';
 import type { ResolvedConfig } from '@deepseek-ai/dsh-compaction-basic';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { ContentBlock, Message, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm';
+import type { ContentBlock, RequestMessage, TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm';
 import type { ConfigData } from './config.js';
 /**
  * The summary directive and safe stream projection follow dsh-compaction-basic
@@ -13,7 +13,8 @@ import type { ConfigData } from './config.js';
 export declare const COMPACTION_INSTRUCTION: string;
 export interface SummaryInput {
     readonly tools?: readonly ToolSchema[];
-    readonly messages: readonly Message[];
+    readonly messages: readonly RequestMessage[];
+    readonly inputTokens: number;
 }
 export interface SummaryOutput {
     summary: ContentBlock[];
